@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "maxGlobalSkills": 20,
+  "globalWhitelist": [
+    "film-creative-preproduction",
+    "short-drama-storyboard",
+    "sw-story-structure",
+    "sw-premise-theme",
+    "visual-skills-image",
+    "visual-skills-video",
+    "literature-review",
+    "scientific-writing",
+    "citation-management",
+    "statistical-analysis",
+    "peer-review",
+    "speckit-specify",
+    "speckit-plan",
+    "speckit-implement",
+    "speckit-bug-fix",
+    "dsh-native-delegation",
+    "dsh-mnemon-memory",
+    "dsh-lazy-tools"
+  ]
+}
