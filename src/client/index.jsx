@@ -16,11 +16,12 @@
  */
 
 import React, { Fragment, useCallback, useEffect, useRef, useState } from 'react'
-import { createPortal } from 'react-dom'
 import fuzzysort from 'fuzzysort'
 import { pinyin } from 'pinyin-pro'
 
-import { computeContextMenuPosition, isOutsidePicker, visibleViewport } from './context-menu.js'
+import { computeContextMenuPosition, visibleViewport } from './context-menu.js'
+import { computePanelPlacement, isOutsideElement, observePanelAnchor } from './panel-placement.js'
+import { installShortcut } from './shortcut.js'
 import { sessionIdOf, useWorkspaceCwd } from './session-view.js'
 import {
   SHARED_STATE_EVENT,
@@ -63,6 +64,20 @@ import {
  * Active session id tracking (`rememberActiveSessionId` / `getActiveSessionId`) lives in
  * `./skill-scope-client.js` so both this UI wiring and Node unit tests share one tracker.
  */
+
+// react-dom is optional: every kernel that has the #17 containing-block bug
+// (DSH Desktop 2.0.23+, kernel 0.3.x) exposes it to client plugins, but older
+// kernels may not. Require it defensively so an old host falls back to the
+// inline menu instead of failing to load the whole client bundle.
+let createPortal = null
+try {
+  createPortal = require('react-dom').createPortal
+} catch {
+  createPortal = null
+}
+
+/** Portal to <body> when react-dom is available; otherwise render in place. */
+const portal = (node) => (createPortal ? createPortal(node, document.body) : node)
 
 /** Required services: slot registry, host connection, official remote skills API, sessions (workspace cwd fallback), input triggers (/ fuzzy source). */
 export const inject = ['slots', 'connection', 'sessions', 'inputTriggers', 'remote', 'remote.skills']
@@ -362,19 +377,17 @@ const FONT_FAMILY = 'var(--dsw-font-family, -apple-system, BlinkMacSystemFont, "
 /**
  * Panel placement.
  *
- * Fixed (not absolute) and anchored to the RIGHT EDGE OF THE WINDOW, with the
- * vertical offset measured from the ⚡ button so it still opens just above the
- * composer.
- *
- * Why not `absolute; right: 0` on the button's own wrapper — which is what it
- * used to be: the ⚡ sits next to the model picker, well left of the composer's
- * right edge, so the panel was right-aligned to *that* and threw itself across
- * the middle of the conversation, covering the text. This was spotted it.
+ * Fixed and portaled to `document.body` so the panel escapes `.composerSeat`'s
+ * sticky stacking context (z-index: 7) and renders above an expanded sidebar.
+ * On desktop viewports it tracks the left edge of any right sidebar via the
+ * composer column's right edge (`[class*="composerSeat"]`) rather than the
+ * window right edge; on narrow viewports (<768px) it falls back to `right: 8`
+ * with `maxWidth: calc(100vw - 16px)`.
  */
 const popoverStyle = {
   position: 'fixed',
-  right: '24px',
   width: '360px',
+  maxWidth: 'calc(100vw - 16px)',
   maxHeight: '460px',
   display: 'flex',
   flexDirection: 'column',
@@ -853,10 +866,13 @@ function SkillPickerButton(props) {
   const [pinned, setPinned] = useState(() => getWorkspacePinned(workspaceKey))
   const [active, setActive] = useState(0)
   const boxRef = useRef(null)
+  const panelRef = useRef(null)
+  const searchRef = useRef(null)
   /**
-   * The portalled actions menu. It is not a DOM descendant of `boxRef`, so the
-   * outside-click test has to know about it explicitly — otherwise every click
-   * on a menu row dismisses the panel before the row's own onClick runs.
+   * The portalled actions menu. It is not a DOM descendant of `boxRef` or
+   * `panelRef`, so the outside-click test has to know about it explicitly —
+   * otherwise every click on a menu row dismisses the panel before the row's
+   * own onClick runs.
    */
   const menuRef = useRef(null)
   const itemRefs = useRef([])
@@ -873,11 +889,33 @@ function SkillPickerButton(props) {
   /** Pending long-press timer for the touch path (see the menu below). */
   const longPressRef = useRef(0)
   /**
-   * Distance from the window bottom to the panel's bottom edge, measured from
-   * the ⚡ button each time the panel opens. See `popoverStyle`: the horizontal
-   * anchor is the window's right edge, only the height follows the button.
+   * Panel coordinates measured from the ⚡ button (vertical) and the composer
+   * column `[class*="composerSeat"]` (horizontal on desktop), recalculated when
+   * opening, resizing, or toggling the right sidebar.
    */
   const [panelBottom, setPanelBottom] = useState(88)
+  const [panelRight, setPanelRight] = useState(24)
+
+  const measurePanel = useCallback(() => {
+    const el = boxRef.current
+    if (!el) return
+    const rect = el.getBoundingClientRect()
+    const seat = el.closest('[class*="composerSeat"]')
+    const { bottom, right } = computePanelPlacement({
+      innerWidth: window.innerWidth,
+      innerHeight: window.innerHeight,
+      buttonRect: rect,
+      seatRect: seat ? seat.getBoundingClientRect() : null,
+    })
+    setPanelBottom(bottom)
+    setPanelRight(right)
+  }, [])
+
+  useEffect(() => {
+    if (!open) return undefined
+    measurePanel()
+    return observePanelAnchor(boxRef.current, measurePanel)
+  }, [open, measurePanel])
 
   // The usage store is shared with the official `/` menu: picks made there go
   // through workspace-scoped state. Refresh this panel's state from storage
@@ -1443,11 +1481,7 @@ function SkillPickerButton(props) {
     if (!open) {
       // Measure before opening so the panel is already in place on its first
       // paint (no visible jump).
-      const el = boxRef.current
-      if (el !== null) {
-        const rect = el.getBoundingClientRect()
-        setPanelBottom(Math.max(64, Math.round(window.innerHeight - rect.top + 8)))
-      }
+      measurePanel()
       // Pull first: a pin or a pick made on another client (desktop ↔ web ↔
       // phone) should be visible the moment this panel opens. The pull fires
       // SHARED_STATE_EVENT, which is what refreshes `usage`/`pinned` here.
@@ -1477,6 +1511,15 @@ function SkillPickerButton(props) {
     }
     setOpen(!open)
   }
+
+  useEffect(() => installShortcut(
+    document,
+    () => {
+      try { return localStorage.getItem('dsh-skill-picker:shortcut') ?? 'Alt+K' } catch { return 'Alt+K' }
+    },
+    () => boxRef.current !== null && boxRef.current.getClientRects().length > 0,
+    () => { if (open) searchRef.current?.focus(); else toggle() },
+  ))
 
   const insertIntoComposer = (text) => {
     const draft = draftRef.current
@@ -1530,10 +1573,10 @@ function SkillPickerButton(props) {
   useEffect(() => {
     if (!open) return
     const onDown = (event) => {
-      // The menu is a body portal: not a descendant of the panel box, but still
-      // part of the picker. Without menuRef here a mousedown on any menu row
-      // closes the panel and the row never gets its click.
-      if (isOutsidePicker(event.target, boxRef.current, menuRef.current)) setOpen(false)
+      // Both the panel and the actions menu may live in document.body portals,
+      // outside boxRef; include all three containers so clicks inside either
+      // portal do not dismiss the panel before the target handler runs.
+      if (isOutsideElement(event.target, boxRef.current, panelRef.current, menuRef.current)) setOpen(false)
     }
     document.addEventListener('mousedown', onDown)
     return () => document.removeEventListener('mousedown', onDown)
@@ -1609,6 +1652,12 @@ function SkillPickerButton(props) {
     itemRefs.current[active]?.scrollIntoView({ block: 'nearest' })
   }, [active, navigableItems.length])
 
+  const closePanelAndRefocus = () => {
+    setOpen(false)
+    const from = boxRef.current
+    window.requestAnimationFrame(() => focusComposer(from))
+  }
+
   const onKeyDown = (event) => {
     if (event.key === 'Tab' && activeTab !== 'workflow' && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey) {
       event.preventDefault()
@@ -1618,7 +1667,12 @@ function SkillPickerButton(props) {
     }
     if (event.key === 'Escape') {
       event.preventDefault()
-      setOpen(false)
+      event.stopPropagation()
+      if (menu !== undefined) {
+        setMenu(undefined)
+        return
+      }
+      closePanelAndRefocus()
       return
     }
     if (activeTab !== 'skills') return
@@ -1654,14 +1708,21 @@ function SkillPickerButton(props) {
       >
         <BoltIcon />
       </button>
-      {open && (
+      {open && portal(
         <div
+          ref={panelRef}
+          data-dsh-skill-picker="1"
           data-window-drag-exclude="true"
-          style={{ ...popoverStyle, bottom: `${panelBottom}px` }}
+          style={{ ...popoverStyle, right: `${panelRight}px`, bottom: `${panelBottom}px` }}
           onKeyDown={(event) => {
             if (event.key === 'Escape') {
               event.preventDefault()
-              setOpen(false)
+              event.stopPropagation()
+              if (menu !== undefined) {
+                setMenu(undefined)
+                return
+              }
+              closePanelAndRefocus()
             }
           }}
         >
@@ -1704,6 +1765,7 @@ function SkillPickerButton(props) {
             </button>
           </div>
           <input
+            ref={searchRef}
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             onKeyDown={onKeyDown}
@@ -2488,8 +2550,10 @@ function SkillPickerButton(props) {
               {/* The actions menu, in a document.body portal: `position: fixed`
                   coordinates then stay viewport-relative even when an ancestor
                   carries a transform/filter (which would otherwise become the
-                  containing block and drag the menu away from the pointer). */}
-              {menu !== undefined && createPortal(
+                  containing block and drag the menu away from the pointer).
+                  (portal() falls back to inline rendering when react-dom is
+                  unavailable.) */}
+              {menu !== undefined && portal(
                 <div
                   ref={menuRef}
                   style={{
@@ -2605,8 +2669,7 @@ function SkillPickerButton(props) {
                       </div>
                     </>
                   )}
-                </div>,
-                document.body,
+                </div>
               )}
             </>
           )}
@@ -2795,6 +2858,7 @@ export function apply(ctx) {
       // `order: 2` (official) → `-1`: the skill group sorts above commands.
       order: -1,
       onPick: trackPick,
+      list: (session) => listSkills(session?.sessionId),
       borrowSource: ({ sessionId, query, signal }) => {
         rememberActiveSessionId(sessionId, { ignoreEmpty: true })
         const sid = normalizeSessionId(sessionId)

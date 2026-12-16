@@ -712,12 +712,73 @@ export function wrapSkillSource(source, hooks = {}) {
 }
 
 /**
+ * Build the source the picker registers itself when the official `ui-skill`
+ * plugin is not loaded at all (DSH 0.2.3+ ships it as an optional row, so a
+ * plain upgrade drops the `/` skill group entirely).
+ *
+ * Only the members the menu actually reads are implemented; matching goes
+ * through the picker's own ranker (with `sid` forwarded for workspace-scoped
+ * pins/usage), so the fallback matches the ⚡ panel's list.
+ *
+ * @param hooks - { rank, order, onPick, list }.
+ * @returns a source object for `inputTriggers.registerSource`.
+ */
+export function fallbackSource(hooks = {}) {
+  const { rank, order, onPick, list } = hooks
+  let lastSessionId
+  return {
+    trigger: SKILL_SOURCE.trigger,
+    name: SKILL_SOURCE.name,
+    order: typeof order === 'number' ? order : -1,
+    async candidates(session, args) {
+      const options = args ?? {}
+      const query = String(options.query ?? '').trim()
+      const sid = session?.sessionId ?? options.projection?.sessionId ?? options.sessionId
+      if (typeof sid === 'string' && sid !== '') lastSessionId = sid
+      const listSession = (session !== null && typeof session === 'object' && session.sessionId !== undefined)
+        ? session
+        : (typeof sid === 'string' && sid !== '' ? { sessionId: sid } : session)
+      let items
+      try {
+        items = await list(listSession)
+      } catch {
+        items = []
+      }
+      if (!Array.isArray(items)) return []
+      if (typeof rank !== 'function') return items
+      try {
+        return rank(items, query, sid)
+      } catch {
+        return items
+      }
+    },
+    onPick(args) {
+      const candidate = args?.candidate
+      const name = candidate?.name
+      const sid = args?.projection?.sessionId ?? args?.sessionId ?? lastSessionId
+      if (typeof name === 'string' && typeof onPick === 'function') {
+        try {
+          onPick(name, sid)
+        } catch {
+          /* usage bookkeeping is best-effort */
+        }
+      }
+      return { text: typeof name === 'string' && name !== '' ? `/${name} ` : '' }
+    },
+  }
+}
+
+/**
  * Install the takeover, retrying while the official plugin has not registered
  * its source yet (both halves load during the same client boot, in an order the
  * picker does not control).
  *
+ * When the official source never appears — the kernel ships `ui-skill` as an
+ * optional row this profile never loaded — the picker registers its own source
+ * instead of leaving the `/` menu without a skill group.
+ *
  * @param inputTriggers - the injected service.
- * @param hooks - { rank, order, onPick } passed through to wrapSkillSource.
+ * @param hooks - { rank, order, onPick, list } passed through to wrapSkillSource / fallbackSource.
  * @param options - attempts (default 40) / intervalMs (default 250).
  * @returns a disposer that stops retrying and unwraps.
  */
@@ -737,6 +798,26 @@ export function installSlashFuzzy(inputTriggers, hooks = {}, options = {}) {
         if (attempts++ < maxAttempts) {
           timer = setTimeout(attempt, intervalMs)
         } else {
+          // The official source never registered. Register our own so the menu
+          // keeps its skill group; only fall back to the loud give-up when the
+          // service exposes no registerSource or no catalogue reader.
+          const register = inputTriggers?.registerSource
+          if (typeof register === 'function' && typeof hooks.list === 'function') {
+            try {
+              const unregister = register.call(inputTriggers, fallbackSource(hooks))
+              restore = () => {
+                try { if (typeof unregister === 'function') unregister() } catch { /* already gone */ }
+                if (enhancementMode === 'fallback') enhancementMode = undefined
+              }
+              enhancementMode = 'fallback'
+              noteDiag({ mode: 'fallback', installed: true })
+              console.warn('[dsh-skill-picker] the official "skill" trigger source is absent;'
+                + ' registered a fallback source so the / menu keeps its skill group.')
+              return
+            } catch (error) {
+              noteDiag({ mode: 'none', gaveUp: true, fallbackError: String(error?.message ?? error) })
+            }
+          }
           // Loud on the give-up case. The first release of this module reached
           // for a helper the service does not have and then quietly did nothing
           // for ten seconds; nobody could tell it had never run.
