@@ -20,6 +20,12 @@ import { pinyin } from 'pinyin-pro'
 
 const CATALOG_TTL_MS = 4000
 const catalogCache = new Map()
+// Successful catalogs that explicitly report an unresolved workspace (workspaceId
+// present but null/blank) may only contain global items because the host has not
+// resolved the workspace yet. They are safe to share with in-flight waiters but
+// must not be locked into the cache; a later tab open should refetch. Legacy hosts
+// that omit the workspaceId field entirely keep the previous caching behavior.
+const uncacheableCatalogResults = new WeakSet()
 const pinyinCache = new Map()
 
 /** Clear cached MCP slash catalogs (for tests and reconnects). */
@@ -73,29 +79,104 @@ export async function fetchMcpSlashCatalog(sessionId, { force = false, timeoutMs
       sessionId: '',
       groups: [],
       servers: [],
+      disabledServers: [],
       error: '无法取得当前会话 MCP 列表（缺少会话 ID）',
     }
   }
 
-  const now = Date.now()
-  if (!force) {
-    const cached = catalogCache.get(sid)
-    if (cached !== undefined && now - cached.at < CATALOG_TTL_MS) {
-      return cached.value
-    }
-  }
+  const cancelled = { ok: false, sessionId: sid, groups: [], servers: [], disabledServers: [], timedOut: false, aborted: true }
+  if (signal?.aborted) return cancelled
+  const cached = peekMcpCatalog(sid)
+  if (!force && cached) return cached
 
+  // The request belongs to the session, not to a transient tab or slash query.
+  let entry = catalogCache.get(sid)
+  if (!entry?.pending || entry.timeoutMs !== timeoutMs) {
+    entry = { timeoutMs }
+    catalogCache.set(sid, entry)
+    entry.pending = requestCatalog(sid, timeoutMs)
+      .then(result => {
+        // A mutation may have invalidated this request while it was in flight.
+        if (catalogCache.get(sid) !== entry) return { ...cancelled, aborted: false, error: '目录已变更，请重新打开' }
+        if (result.ok && !uncacheableCatalogResults.has(result)) catalogCache.set(sid, { at: Date.now(), value: result })
+        else catalogCache.delete(sid)
+        return result
+      })
+      .catch(error => {
+        // A broken shared request must settle every waiter (never hang a tab
+        // or slash query) and must not leave a poisoned entry in the cache.
+        if (catalogCache.get(sid) === entry) catalogCache.delete(sid)
+        return {
+          ok: false,
+          sessionId: sid,
+          groups: [],
+          servers: [],
+          disabledServers: [],
+          error: String(error?.message ?? error ?? 'MCP 目录请求失败'),
+        }
+      })
+  }
+  if (!signal) return entry.pending
+  const pending = entry.pending
+  return new Promise(resolve => {
+    const abort = () => resolve(cancelled)
+    signal.addEventListener('abort', abort, { once: true })
+    pending.then(
+      result => {
+        signal.removeEventListener('abort', abort)
+        resolve(result)
+      },
+      error => {
+        signal.removeEventListener('abort', abort)
+        resolve({ ...cancelled, aborted: false, error: String(error?.message ?? error ?? 'MCP 目录请求失败') })
+      },
+    )
+  })
+}
+
+export function peekMcpCatalog(sid) {
+  const cached = catalogCache.get(sid)
+  return cached?.value && Date.now() - cached.at < CATALOG_TTL_MS ? cached.value : null
+}
+
+function normalizeCatalogUnavailableMember(raw) {
+  const serverName = String(raw?.serverName ?? '').trim()
+  if (!serverName) return null
+  const reason = String(raw?.reason ?? '').trim()
+  return { serverName, reason: reason || 'unavailable' }
+}
+
+function normalizeCatalogGroup(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  return {
+    ...raw,
+    servers: Array.isArray(raw.servers) ? raw.servers : [],
+    unavailableMembers: Array.isArray(raw.unavailableMembers)
+      ? raw.unavailableMembers.map(normalizeCatalogUnavailableMember).filter(Boolean)
+      : [],
+  }
+}
+
+function normalizeCatalogServer(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const server = { ...raw }
+  if (typeof raw.connectionState === 'string') server.connectionState = raw.connectionState.trim()
+  if (typeof raw.sessionInjectionIssue === 'string') server.sessionInjectionIssue = raw.sessionInjectionIssue.trim()
+  return server
+}
+
+function normalizeDisabledServer(raw) {
+  const serverName = String(raw?.serverName ?? '').trim()
+  if (!serverName) return null
+  return { serverName, name: String(raw?.name ?? '').trim() }
+}
+
+async function requestCatalog(sid, timeoutMs) {
+  const perf = globalThis.performance
+  const start = perf?.now()
   const controller = typeof AbortController === 'function' ? new AbortController() : null
   let timer
-  // Distinguish "our own timeout fired" from "the caller cancelled": the former
-  // is retryable and must surface as a timeout, the latter must stay silent so
-  // a fast session switch never paints an error.
   let timedOut = false
-  const onParentAbort = () => controller?.abort()
-  if (signal && controller) {
-    if (signal.aborted) controller.abort()
-    else signal.addEventListener('abort', onParentAbort, { once: true })
-  }
   if (controller && timeoutMs > 0) {
     timer = setTimeout(() => {
       timedOut = true
@@ -110,15 +191,15 @@ export async function fetchMcpSlashCatalog(sessionId, { force = false, timeoutMs
       signal: controller?.signal,
     })
     if (!res.ok) {
-      return { ok: false, status: res.status, sessionId: sid, groups: [], servers: [], error: `HTTP ${res.status}` }
+      return { ok: false, status: res.status, sessionId: sid, groups: [], servers: [], disabledServers: [], error: `HTTP ${res.status}` }
     }
     const data = await res.json().catch(() => null)
     if (!data || data.ok !== true) {
-      return { ok: false, sessionId: sid, groups: [], servers: [], error: data?.error || 'invalid catalog response' }
+      return { ok: false, sessionId: sid, groups: [], servers: [], disabledServers: [], error: data?.error || 'invalid catalog response' }
     }
     const returnedSid = typeof data.sessionId === 'string' ? data.sessionId.trim() : ''
     if (returnedSid !== '' && returnedSid !== sid) {
-      return { ok: false, sessionId: sid, groups: [], servers: [], error: '会话标识不匹配，已丢弃过期响应' }
+      return { ok: false, sessionId: sid, groups: [], servers: [], disabledServers: [], error: '会话标识不匹配，已丢弃过期响应' }
     }
     const normalized = {
       ok: true,
@@ -127,11 +208,15 @@ export async function fetchMcpSlashCatalog(sessionId, { force = false, timeoutMs
         ? data.workspaceId.trim()
         : null,
       supportsToolAlways: data.supportsToolAlways === true,
-      groups: Array.isArray(data.groups) ? data.groups : [],
+      groups: Array.isArray(data.groups) ? data.groups.map(normalizeCatalogGroup).filter(Boolean) : [],
       visibleGroups: Array.isArray(data.visibleGroups) ? data.visibleGroups : null,
-      servers: Array.isArray(data.servers) ? data.servers : [],
+      servers: Array.isArray(data.servers) ? data.servers.map(normalizeCatalogServer).filter(Boolean) : [],
+      disabledServers: Array.isArray(data.disabledServers) ? data.disabledServers.map(normalizeDisabledServer).filter(Boolean) : [],
     }
-    catalogCache.set(sid, { at: Date.now(), value: normalized })
+    const hasWorkspaceIdField = Object.prototype.hasOwnProperty.call(data, 'workspaceId')
+    if (hasWorkspaceIdField && normalized.workspaceId === null) {
+      uncacheableCatalogResults.add(normalized)
+    }
     return normalized
   } catch (error) {
     const abortError = error?.name === 'AbortError'
@@ -140,6 +225,7 @@ export async function fetchMcpSlashCatalog(sessionId, { force = false, timeoutMs
       sessionId: sid,
       groups: [],
       servers: [],
+      disabledServers: [],
       timedOut,
       // External cancellation only: a timeout is reported via timedOut so the
       // UI can retry instead of treating the result as "session switched".
@@ -150,7 +236,8 @@ export async function fetchMcpSlashCatalog(sessionId, { force = false, timeoutMs
     }
   } finally {
     if (timer !== undefined) clearTimeout(timer)
-    if (signal) signal.removeEventListener('abort', onParentAbort)
+    perf?.clearMeasures?.('skill-picker:mcp:request-response')
+    perf?.measure?.('skill-picker:mcp:request-response', { start })
   }
 }
 
@@ -171,6 +258,17 @@ export function isMcpToolEnableable(tool) {
   return String(tool?.status ?? '') === 'enableable'
 }
 
+const REVOCABLE_MCP_TOOL_STATUSES = new Set(['session_granted', 'session_active', 'session_ttl'])
+
+/**
+ * Whether the per-tool「移除」action applies. Session-held grants — including
+ * temporary `session_ttl` grants — can be explicitly revoked; globally
+ * available tools and auto-injected/always tools cannot.
+ */
+export function canRevokeMcpTool(status) {
+  return REVOCABLE_MCP_TOOL_STATUSES.has(String(status ?? ''))
+}
+
 /** Human-readable label for a tool's session status. */
 export function formatMcpToolStatusLabel(status) {
   switch (String(status ?? '')) {
@@ -186,23 +284,29 @@ export function formatMcpToolStatusLabel(status) {
       return '单工具自动注入'
     case 'enableable':
       return '可为本会话启用'
+    case 'unavailable':
+      return '仅缓存 · 未观测'
     default:
       return String(status ?? '')
   }
 }
 
 /**
- * Partition `server.tools` (C1 contract) into `availableTools` and `enableableTools`.
+ * Partition `server.tools` (C1 contract) into `availableTools`, `enableableTools`
+ * and `unavailableTools`. Only explicit `enableable` tools may be granted:
+ * cached-but-unobserved tools (`unavailable`) and unknown statuses are never
+ * presented as grantable.
  */
 export function classifyMcpServerTools(server) {
   const rawTools = Array.isArray(server?.tools) ? server.tools : []
   const availableTools = []
   const enableableTools = []
+  const unavailableTools = []
   for (const raw of rawTools) {
     const publicName = String(raw?.publicName ?? '').trim()
     const toolName = String(raw?.toolName ?? publicName).trim()
     if (!publicName && !toolName) continue
-    const status = String(raw?.status ?? 'enableable')
+    const status = String(raw?.status ?? 'unavailable').trim() || 'unavailable'
     const item = {
       publicName: publicName || toolName,
       toolName: toolName || publicName,
@@ -212,8 +316,9 @@ export function classifyMcpServerTools(server) {
     }
     if (isMcpToolAvailable(item)) availableTools.push(item)
     else if (isMcpToolEnableable(item)) enableableTools.push(item)
+    else unavailableTools.push(item)
   }
-  return { availableTools, enableableTools }
+  return { availableTools, enableableTools, unavailableTools }
 }
 
 /**
@@ -318,14 +423,53 @@ export function formatMcpStatusText(server) {
   return `未开 · ${total}工具`
 }
 
+/** Human-readable label for a group's unavailable member reason. */
+export function formatMcpUnavailableReason(reason) {
+  const value = String(reason ?? '').trim()
+  switch (value) {
+    case 'disabled':
+      return '已停用'
+    case 'missing':
+      return '未安装'
+    case 'unavailable':
+      return '不可用'
+    default:
+      return value || '不可用'
+  }
+}
+
+const MCP_CONNECTION_STATE_LABELS = Object.freeze({
+  healthy: '已连接',
+  connected: '已连接',
+  degraded: '部分异常',
+  recovering: '自动重试中',
+  reauth: '需重新授权',
+  'authorization-required': '需授权',
+  unavailable: '连接异常',
+  disconnected: '未连接',
+  disabled: '已停用',
+  configured: '已配置',
+  'not-checked': '未检查',
+  unknown: '状态未知',
+})
+
+/** Human-readable label for a server's observed connection health state. */
+export function formatMcpConnectionState(state) {
+  const value = String(state ?? '').trim()
+  if (value === '') return ''
+  return MCP_CONNECTION_STATE_LABELS[value] ?? value
+}
+
 /**
  * Build unified `/mcp` candidate items covering:
  * - 5 `@领域` domain groups
  * - `drop` deactivation command
  * - enabled MCP servers
+ * - visible disabled MCP servers (display-only, never selectable)
  */
 export function buildMcpSlashCandidates(catalog) {
   const servers = Array.isArray(catalog?.servers) ? catalog.servers : []
+  const disabledServers = Array.isArray(catalog?.disabledServers) ? catalog.disabledServers : []
   const rawGroups = Array.isArray(catalog?.visibleGroups)
     ? catalog.visibleGroups
     : (Array.isArray(catalog?.groups) ? catalog.groups : [])
@@ -334,10 +478,21 @@ export function buildMcpSlashCandidates(catalog) {
       .filter((s) => s?.enabled !== false && String(s?.serverName ?? '').trim() !== '')
       .map((s) => String(s.serverName).trim()),
   )
-  const groups = (Array.isArray(catalog?.visibleGroups) || servers.length > 0 || catalog?.ok === true)
-    ? rawGroups.filter((group) => (
-        Array.isArray(group?.servers) && group.servers.some((srv) => visibleEnabledServers.has(String(srv ?? '').trim()))
-      ))
+  const filterGroups = Array.isArray(catalog?.visibleGroups)
+    || Array.isArray(catalog?.disabledServers)
+    || servers.length > 0
+    || catalog?.ok === true
+  const membersOf = (group) => {
+    const raw = Array.isArray(group?.servers) ? group.servers : []
+    return filterGroups
+      ? raw.filter((srv) => visibleEnabledServers.has(String(srv ?? '').trim()))
+      : raw
+  }
+  const unavailableOf = (group) => (Array.isArray(group?.unavailableMembers) ? group.unavailableMembers : [])
+    .map(normalizeCatalogUnavailableMember)
+    .filter(Boolean)
+  const groups = filterGroups
+    ? rawGroups.filter((group) => membersOf(group).length > 0 || unavailableOf(group).length > 0)
     : rawGroups
   const items = []
 
@@ -345,8 +500,17 @@ export function buildMcpSlashCandidates(catalog) {
     const alias = String(group?.alias ?? '').trim()
     if (!alias) continue
     const label = String(group?.label ?? '').trim()
-    const serverList = Array.isArray(group?.servers) ? group.servers : []
-    const desc = [label, serverList.join(', ')].filter(Boolean).join(' · ')
+    const serverList = membersOf(group).map((srv) => String(srv ?? '').trim()).filter(Boolean)
+    const unavailableList = unavailableOf(group)
+    const unavailableText = unavailableList
+      .map((member) => `${member.serverName}（${formatMcpUnavailableReason(member.reason)}）`)
+      .join('、')
+    const actionable = serverList.length > 0
+    const desc = [
+      label,
+      serverList.join(', '),
+      unavailableText ? `不可用：${unavailableText}` : '',
+    ].filter(Boolean).join(' · ')
     items.push({
       kind: 'group',
       target: alias,
@@ -354,8 +518,16 @@ export function buildMcpSlashCandidates(catalog) {
       label: label ? `/mcp ${alias} · ${label}` : `/mcp ${alias}`,
       section: 'MCP 工具',
       description: desc,
-      insertText: `/mcp ${alias} `,
-      searchText: `${alias} ${label} ${serverList.join(' ')}`,
+      ...(actionable
+        ? { insertText: `/mcp ${alias} ` }
+        : { insertText: '', disabled: true, selectable: false }),
+      ...(unavailableList.length > 0 ? { unavailableMembers: unavailableList } : {}),
+      searchText: [
+        alias,
+        label,
+        serverList.join(' '),
+        unavailableList.map((member) => `${member.serverName} ${formatMcpUnavailableReason(member.reason)}`).join(' '),
+      ].join(' '),
     })
   }
 
@@ -376,10 +548,15 @@ export function buildMcpSlashCandidates(catalog) {
     if (!serverName) continue
     const displayName = String(server?.name ?? '').trim()
     const statusText = formatMcpStatusText(server)
+    const connectionState = String(server?.connectionState ?? '').trim()
+    const stateLabel = connectionState ? formatMcpConnectionState(connectionState) : ''
+    const injectionIssue = String(server?.sessionInjectionIssue ?? '').trim()
     const toolNames = Array.isArray(server?.tools)
       ? server.tools.map((t) => `${t?.toolName ?? ''} ${t?.publicName ?? ''}`).join(' ')
       : ''
     const descParts = [statusText]
+    if (stateLabel) descParts.push(`连接：${stateLabel}`)
+    if (injectionIssue) descParts.push(injectionIssue)
     if (displayName && displayName.toLowerCase() !== serverName.toLowerCase()) {
       descParts.push(displayName)
     }
@@ -392,7 +569,29 @@ export function buildMcpSlashCandidates(catalog) {
       section: 'MCP 工具',
       description: descParts.join(' · '),
       insertText: `/mcp ${serverName} `,
-      searchText: `${serverName} ${displayName} ${statusText} ${toolNames}`,
+      searchText: `${serverName} ${displayName} ${statusText} ${stateLabel} ${injectionIssue} ${toolNames}`,
+    })
+  }
+
+  for (const raw of disabledServers) {
+    const entry = normalizeDisabledServer(raw)
+    if (!entry || visibleEnabledServers.has(entry.serverName)) continue
+    const { serverName, name } = entry
+    items.push({
+      kind: 'disabled-server',
+      target: serverName,
+      serverName,
+      server: { serverName, name, enabled: false, disabled: true },
+      name: `mcp ${serverName}`,
+      label: `/mcp ${serverName}`,
+      section: 'MCP 工具',
+      description: name && name.toLowerCase() !== serverName.toLowerCase()
+        ? `已停用 · 不可启用 · ${name}`
+        : '已停用 · 不可启用',
+      insertText: '',
+      disabled: true,
+      selectable: false,
+      searchText: `${serverName} ${name} 已停用 停用 disabled`,
     })
   }
 
@@ -462,6 +661,9 @@ export function installMcpSlashSource(inputTriggers) {
       }
     },
     onPick({ candidate } = {}) {
+      if (candidate?.disabled === true || candidate?.selectable === false) {
+        return { text: '' }
+      }
       const text = typeof candidate?.insertText === 'string' && candidate.insertText !== ''
         ? candidate.insertText
         : '/mcp '
@@ -478,7 +680,7 @@ export function installMcpSlashSource(inputTriggers) {
   }
 }
 
-const SSE_RELOAD_EVENT_TYPES = new Set(['connections', 'catalog', 'scope', 'tools'])
+const SSE_RELOAD_EVENT_TYPES = new Set(['connections', 'catalog', 'scope', 'tools', 'status', 'governance'])
 
 /**
  * Call `POST /mcp-connector/api` using the plugin's `{ method, params }` contract.
@@ -736,6 +938,8 @@ export function createMcpStatusSubscription({
   let debounceTimer
   let retriesExhausted = false
   let hiddenSinceLastVisible = false
+  let readySequence = null
+  let lastEventSequence = null
 
   const clearTimers = () => {
     if (reconnectTimer !== undefined) {
@@ -781,16 +985,45 @@ export function createMcpStatusSubscription({
     const onOpen = () => {
       retryCount = 0
     }
+    const parseEventPayload = (event) => {
+      try {
+        const parsed = JSON.parse(event?.data ?? '')
+        return parsed && typeof parsed === 'object' ? parsed : null
+      } catch {
+        return null
+      }
+    }
+    const readEventSequence = (payload) => {
+      const raw = payload?.sequence
+      if (typeof raw === 'number') return Number.isFinite(raw) ? raw : null
+      if (typeof raw === 'string' && raw.trim() !== '') {
+        const parsed = Number(raw)
+        return Number.isFinite(parsed) ? parsed : null
+      }
+      return null
+    }
+    const handleReadyEvent = (event) => {
+      if (disposed || doc?.hidden === true) return
+      const payload = parseEventPayload(event)
+      const sequence = readEventSequence(payload)
+      // The stream's initial `ready` announces the hub's current sequence.
+      // Any status event at or below that baseline describes state we already
+      // fetched with the initial catalog load, so it must not re-trigger it.
+      readySequence = sequence
+      lastEventSequence = null
+    }
     const handleStatusEvent = (event) => {
       if (disposed || doc?.hidden === true) return
-      let payload
-      try {
-        payload = JSON.parse(event?.data ?? '')
-      } catch {
-        return
+      const payload = parseEventPayload(event)
+      if (!payload) return
+      const sequence = readEventSequence(payload)
+      if (sequence !== null) {
+        if (readySequence !== null && sequence <= readySequence) return
+        if (lastEventSequence !== null && sequence <= lastEventSequence) return
       }
       const eventType = String(payload?.type ?? '')
       if (SSE_RELOAD_EVENT_TYPES.has(eventType)) {
+        if (sequence !== null) lastEventSequence = sequence
         try {
           onStatus?.(eventType, payload)
         } catch {
@@ -828,6 +1061,7 @@ export function createMcpStatusSubscription({
 
     if (typeof instance.addEventListener === 'function') {
       instance.addEventListener('open', onOpen)
+      instance.addEventListener('ready', handleReadyEvent)
       instance.addEventListener('status', handleStatusEvent)
       instance.addEventListener('error', onError)
     } else {
@@ -835,6 +1069,7 @@ export function createMcpStatusSubscription({
       // are delivered through the on<name> properties, so onstatus MUST be
       // bound or every status event is silently dropped.
       instance.onopen = onOpen
+      instance.onready = handleReadyEvent
       instance.onstatus = handleStatusEvent
       instance.onerror = onError
     }

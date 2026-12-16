@@ -19,18 +19,24 @@
 import React, { Fragment, useCallback, useEffect, useRef, useState } from 'react'
 import {
   applyMcpScopeChange,
+  canRevokeMcpTool,
   classifyMcpServerTools,
   createMcpStatusSubscription,
   fetchMcpSlashCatalog,
+  peekMcpCatalog,
+  formatMcpConnectionState,
   formatMcpStatusText,
   formatMcpToolStatusLabel,
+  formatMcpUnavailableReason,
   getMcpServerActionState,
   grantMcpSessionTool,
+  isMcpToolEnableable,
   mcpPinyinText,
   revokeMcpSessionTool,
   setMcpInjectionMode,
   setMcpToolAlways,
 } from './mcp-slash-source.js'
+import { performanceMark } from './panel-loading.js'
 
 const FONT_FAMILY = 'var(--dsw-font-family, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Helvetica Neue", Helvetica, Arial, sans-serif)'
 
@@ -168,17 +174,24 @@ function normalizeSid(sessionId) {
   return typeof sessionId === 'string' ? sessionId.trim() : ''
 }
 
-export function McpTab({ sessionId, query, recommended = [], onInsert, listStyle }) {
-  const sid = normalizeSid(sessionId)
-  const [state, setState] = useState(() => ({
+function initialCatalogState(sid) {
+  const cached = peekMcpCatalog(sid)
+  if (cached) return { ...cached, loading: false, error: '' }
+  return {
     loading: sid !== '',
     ok: false,
     workspaceId: null,
     supportsToolAlways: false,
     groups: [],
     servers: [],
+    disabledServers: [],
     error: sid === '' ? '无法取得当前会话 MCP 列表（缺少会话 ID）' : '',
-  }))
+  }
+}
+
+export function McpTab({ sessionId, query, recommended = [], onInsert, listStyle }) {
+  const sid = normalizeSid(sessionId)
+  const [state, setState] = useState(() => initialCatalogState(sid))
   const [expandedServers, setExpandedServers] = useState({})
   const [busyToolKey, setBusyToolKey] = useState('')
   const [busyServerKey, setBusyServerKey] = useState('')
@@ -189,7 +202,7 @@ export function McpTab({ sessionId, query, recommended = [], onInsert, listStyle
   const requestSeqRef = useRef(0)
   const abortRef = useRef(null)
 
-  const loadCatalog = useCallback((targetSid) => {
+  const loadCatalog = useCallback((targetSid, force = false) => {
     abortRef.current?.abort()
     const seq = ++requestSeqRef.current
     if (!targetSid) {
@@ -201,6 +214,7 @@ export function McpTab({ sessionId, query, recommended = [], onInsert, listStyle
         supportsToolAlways: false,
         groups: [],
         servers: [],
+        disabledServers: [],
         error: '无法取得当前会话 MCP 列表（缺少会话 ID）',
       })
       return
@@ -212,7 +226,7 @@ export function McpTab({ sessionId, query, recommended = [], onInsert, listStyle
       loading: true,
       error: '',
     }))
-    void fetchMcpSlashCatalog(targetSid, { force: true, signal: controller?.signal }).then((res) => {
+    void fetchMcpSlashCatalog(targetSid, { force, signal: controller?.signal }).then((res) => {
       // An internal timeout also aborts our controller; only a real external
       // cancellation (unmount / session switch) may swallow the result — a
       // timeout must render as a retryable error instead of a stuck spinner.
@@ -227,6 +241,7 @@ export function McpTab({ sessionId, query, recommended = [], onInsert, listStyle
         supportsToolAlways: res.ok && res.supportsToolAlways === true,
         groups: res.ok ? res.groups : [],
         servers: res.ok ? res.servers : [],
+        disabledServers: res.ok ? (res.disabledServers ?? []) : [],
         error: res.error || '',
       })
     })
@@ -239,17 +254,9 @@ export function McpTab({ sessionId, query, recommended = [], onInsert, listStyle
     setBusyServerKey('')
     setRecentlyGranted({})
     setExpandedServers({})
-    // Immediately wipe previous session's groups/servers so switching sessions
-    // never flashes stale MCP entries.
-    setState({
-      loading: sid !== '',
-      ok: false,
-      workspaceId: null,
-      supportsToolAlways: false,
-      groups: [],
-      servers: [],
-      error: sid === '' ? '无法取得当前会话 MCP 列表（缺少会话 ID）' : '',
-    })
+    const initial = initialCatalogState(sid)
+    setState(initial)
+    if (initial.ok) return () => abortRef.current?.abort()
     if (sid !== '') {
       loadCatalog(sid)
     } else {
@@ -268,7 +275,7 @@ export function McpTab({ sessionId, query, recommended = [], onInsert, listStyle
       sessionId: sid,
       active: true,
       onReload: () => {
-        if (activeSidRef.current === sid) loadCatalog(sid)
+        if (activeSidRef.current === sid) loadCatalog(sid, true)
       },
     })
     return () => {
@@ -279,6 +286,10 @@ export function McpTab({ sessionId, query, recommended = [], onInsert, listStyle
   const handleGrantTool = async (server, tool) => {
     if (!sid) {
       setNotice({ kind: 'err', text: '无法取得当前会话 MCP 列表（缺少会话 ID）' })
+      return
+    }
+    if (!isMcpToolEnableable(tool)) {
+      setNotice({ kind: 'err', text: '该工具当前仅缓存或未观测，不能在本会话启用' })
       return
     }
     const connectionKey = String(server?.connectionKey ?? '').trim()
@@ -410,25 +421,62 @@ export function McpTab({ sessionId, query, recommended = [], onInsert, listStyle
     loadCatalog(targetSid)
   }
 
-  if (state.loading && state.groups.length === 0 && state.servers.length === 0) {
-    return <div style={statusMessageStyle}>加载 MCP 目录中…</div>
+  // Marks only fire once catalog data is actually committed and rendered, so
+  // they distinguish real data from the loading placeholder and error view.
+  useEffect(() => {
+    if (!state.ok) return
+    performanceMark('render:mcp-data', {
+      sessionId: sid,
+      groups: state.groups.length,
+      servers: state.servers.length,
+      tools: state.servers.reduce((sum, server) => sum + (Array.isArray(server?.tools) ? server.tools.length : 0), 0),
+      loading: state.loading,
+    })
+  }, [sid, state.ok, state.loading, state.groups, state.servers])
+
+  const disabledServerCount = Array.isArray(state.disabledServers) ? state.disabledServers.length : 0
+
+  if (state.loading && state.groups.length === 0 && state.servers.length === 0 && disabledServerCount === 0) {
+    return (
+      <div data-dsh-mcp-state="loading" data-dsh-mcp-session={sid} style={statusMessageStyle}>
+        加载 MCP 目录中…
+      </div>
+    )
   }
 
-  if (!state.ok && state.groups.length === 0 && state.servers.length === 0) {
+  if (!state.ok && state.groups.length === 0 && state.servers.length === 0 && disabledServerCount === 0) {
     const errText = state.error.includes('无法取得当前会话 MCP 列表')
       ? state.error
       : state.error
         ? `无法取得当前会话 MCP 列表（${state.error}）`
         : '无法取得当前会话 MCP 列表'
-    return <div style={statusMessageStyle}>{errText}</div>
+    return (
+      <div data-dsh-mcp-state="error" data-dsh-mcp-session={sid} style={statusMessageStyle}>
+        {errText}
+      </div>
+    )
   }
 
   const q = String(query ?? '').trim().toLowerCase()
   const enabledServers = state.servers.filter((s) => s?.enabled !== false)
+  const disabledServers = (Array.isArray(state.disabledServers) ? state.disabledServers : [])
+    .filter((s) => s && String(s.serverName ?? '').trim() !== '')
+  const unavailableMembersOf = (group) => (Array.isArray(group?.unavailableMembers) ? group.unavailableMembers : [])
+    .map((member) => ({
+      serverName: String(member?.serverName ?? '').trim(),
+      reason: String(member?.reason ?? '').trim() || 'unavailable',
+    }))
+    .filter((member) => member.serverName !== '')
+  const formatUnavailableList = (members) => members
+    .map((member) => `${member.serverName}（${formatMcpUnavailableReason(member.reason)}）`)
+    .join('、')
 
   const filteredGroups = q === ''
     ? state.groups
-    : state.groups.filter((g) => matchText(`${g.alias} ${g.label} ${(g.servers || []).join(' ')}`, q))
+    : state.groups.filter((g) => {
+        const unavailableText = formatUnavailableList(unavailableMembersOf(g))
+        return matchText(`${g.alias} ${g.label} ${(g.servers || []).join(' ')} ${unavailableText}`, q)
+      })
 
   const filteredServers = q === ''
     ? enabledServers
@@ -436,8 +484,12 @@ export function McpTab({ sessionId, query, recommended = [], onInsert, listStyle
         const toolText = Array.isArray(s.tools)
           ? s.tools.map((t) => `${t?.toolName ?? ''} ${t?.publicName ?? ''} ${t?.description ?? ''}`).join(' ')
           : ''
-        return matchText(`${s.serverName} ${s.name ?? ''} ${formatMcpStatusText(s)} ${toolText}`, q)
+        const stateLabel = formatMcpConnectionState(s.connectionState)
+        return matchText(`${s.serverName} ${s.name ?? ''} ${formatMcpStatusText(s)} ${stateLabel} ${s.sessionInjectionIssue ?? ''} ${toolText}`, q)
       })
+  const filteredDisabledServers = q === ''
+    ? disabledServers
+    : disabledServers.filter((s) => matchText(`${s.serverName} ${s.name ?? ''} 已停用 停用 disabled`, q))
 
   const activeServers = filteredServers.filter((s) => {
     if (s.injectionMode === 'always' || (Number(s.activeToolCount) || 0) > 0) return true
@@ -463,28 +515,61 @@ export function McpTab({ sessionId, query, recommended = [], onInsert, listStyle
         })
         .filter(Boolean)
         .slice(0, 5)
-  const noMatches = filteredGroups.length === 0 && filteredServers.length === 0
+  const noMatches = filteredGroups.length === 0 && filteredServers.length === 0 && filteredDisabledServers.length === 0
 
-  const renderGroupRow = (group, keyPrefix = 'group') => (
-    <button
-      key={`${keyPrefix}-${group.alias}`}
-      type="button"
-      onClick={() => onInsert(`/mcp ${group.alias} `)}
-      onMouseEnter={(e) => {
-        e.currentTarget.style.background = 'var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,0.12))'
-      }}
-      onMouseLeave={(e) => {
-        e.currentTarget.style.background = 'transparent'
-      }}
-      style={rowButtonStyle}
-    >
-      <span style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: '2px', flex: '1', minWidth: '0' }}>
-        <span style={titleStyle}>{`${group.alias}${group.label ? ` · ${group.label}` : ''}`}</span>
-        <span style={subtitleStyle}>{(group.servers || []).join(', ')}</span>
-      </span>
-      <span style={badgeStyle}>{`${(group.servers || []).length}台`}</span>
-    </button>
-  )
+  const renderGroupRow = (group, keyPrefix = 'group') => {
+    const actionableServers = (Array.isArray(group?.servers) ? group.servers : [])
+      .map((srv) => String(srv ?? '').trim())
+      .filter(Boolean)
+    const unavailableMembers = unavailableMembersOf(group)
+    const unavailableText = formatUnavailableList(unavailableMembers)
+    const actionable = actionableServers.length > 0
+    const disabled = !actionable
+    return (
+      <button
+        key={`${keyPrefix}-${group.alias}`}
+        type="button"
+        disabled={disabled}
+        title={disabled ? '该组没有当前可用的服务，无法一键启用' : undefined}
+        onClick={() => {
+          if (disabled) return
+          onInsert(`/mcp ${group.alias} `)
+        }}
+        onMouseEnter={(e) => {
+          if (disabled) return
+          e.currentTarget.style.background = 'var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,0.12))'
+        }}
+        onMouseLeave={(e) => {
+          if (disabled) return
+          e.currentTarget.style.background = 'transparent'
+        }}
+        data-dsh-mcp-group={group.alias}
+        data-dsh-mcp-group-actionable={actionableServers.length}
+        data-dsh-mcp-group-unavailable={unavailableMembers.length}
+        style={{ ...rowButtonStyle, ...(disabled ? { opacity: 0.55, cursor: 'not-allowed' } : {}) }}
+      >
+        <span style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: '2px', flex: '1', minWidth: '0' }}>
+          <span style={titleStyle}>{`${group.alias}${group.label ? ` · ${group.label}` : ''}`}</span>
+          {actionableServers.length > 0 && (
+            <span style={subtitleStyle}>{actionableServers.join(', ')}</span>
+          )}
+          {unavailableMembers.length > 0 && (
+            <span
+              style={{ ...subtitleStyle, color: 'var(--dsw-alias-label-warning, #e3b341)' }}
+              data-dsh-mcp-group-unavailable-list={unavailableText}
+            >
+              {`不可用：${unavailableText}`}
+            </span>
+          )}
+        </span>
+        <span style={badgeStyle}>
+          {unavailableMembers.length > 0
+            ? `${actionableServers.length}台 · ${unavailableMembers.length}不可用`
+            : `${actionableServers.length}台`}
+        </span>
+      </button>
+    )
+  }
 
   const renderServerRow = (server, keyPrefix) => {
     const isAlways = server.injectionMode === 'always'
@@ -494,11 +579,16 @@ export function McpTab({ sessionId, query, recommended = [], onInsert, listStyle
     const busyServer = busyServerKey !== '' && busyServerKey === server.connectionKey
     const domainGroups = Array.isArray(server.domainGroups) ? server.domainGroups.filter(Boolean) : []
     const supportsToolAlways = state.supportsToolAlways || server.supportsToolAlways === true
-    const { availableTools, enableableTools } = classifyMcpServerTools(server)
-    const hasTools = availableTools.length > 0 || enableableTools.length > 0
+    const { availableTools, enableableTools, unavailableTools } = classifyMcpServerTools(server)
+    const connectionState = String(server.connectionState ?? '').trim()
+    const stateLabel = connectionState ? formatMcpConnectionState(connectionState) : ''
+    const connectionAlert = connectionState !== ''
+      && !['healthy', 'connected', 'unknown'].includes(connectionState)
+    const injectionIssue = String(server.sessionInjectionIssue ?? '').trim()
+    const hasTools = availableTools.length > 0 || enableableTools.length > 0 || unavailableTools.length > 0
     const expandKey = `${keyPrefix}-${server.connectionKey || server.serverName}`
     const explicitExpand = expandedServers[expandKey]
-    const matchesToolQuery = isSearching && hasTools && [...availableTools, ...enableableTools].some((t) =>
+    const matchesToolQuery = isSearching && hasTools && [...availableTools, ...enableableTools, ...unavailableTools].some((t) =>
       matchText(`${t.toolName} ${t.publicName} ${t.description}`, q),
     )
     const isExpanded = explicitExpand !== undefined
@@ -512,6 +602,7 @@ export function McpTab({ sessionId, query, recommended = [], onInsert, listStyle
     )
     const visibleAvailable = filterToolList(availableTools)
     const visibleEnableable = filterToolList(enableableTools)
+    const visibleUnavailable = filterToolList(unavailableTools)
 
     return (
       <Fragment key={expandKey}>
@@ -531,6 +622,9 @@ export function McpTab({ sessionId, query, recommended = [], onInsert, listStyle
           onMouseLeave={(e) => {
             e.currentTarget.style.background = 'transparent'
           }}
+          data-dsh-mcp-server={server.serverName}
+          data-dsh-mcp-connection-state={connectionState}
+          data-dsh-mcp-injection-issue={injectionIssue}
           style={{ ...rowButtonStyle, flexDirection: 'column', alignItems: 'stretch', gap: '4px', boxSizing: 'border-box' }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', width: '100%' }}>
@@ -550,7 +644,7 @@ export function McpTab({ sessionId, query, recommended = [], onInsert, listStyle
                 style={dropChipStyle}
                 title="展开或收起单工具列表"
               >
-                {isExpanded ? '收起工具' : `工具 ${availableTools.length + enableableTools.length}`}
+                {isExpanded ? '收起工具' : `工具 ${availableTools.length + enableableTools.length + unavailableTools.length}`}
               </button>
             )}
             <span
@@ -580,6 +674,34 @@ export function McpTab({ sessionId, query, recommended = [], onInsert, listStyle
               </button>
             )}
           </div>
+          {(stateLabel !== '' || injectionIssue !== '') && (
+            <div
+              style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '4px' }}
+            >
+              {stateLabel !== '' && (
+                <span
+                  data-dsh-mcp-connection-state-badge={connectionState}
+                  style={{
+                    ...badgeStyle,
+                    ...(connectionAlert
+                      ? { color: 'var(--dsw-alias-label-warning, #e3b341)', borderColor: 'var(--dsw-alias-border-l1, rgba(227,179,65,0.45))' }
+                      : {}),
+                  }}
+                  title={`连接状态：${stateLabel}`}
+                >
+                  {`连接：${stateLabel}`}
+                </span>
+              )}
+              {injectionIssue !== '' && (
+                <span
+                  data-dsh-mcp-injection-issue-banner={injectionIssue}
+                  style={{ ...subtitleStyle, color: 'var(--dsw-alias-label-warning, #e3b341)', whiteSpace: 'normal' }}
+                >
+                  {injectionIssue}
+                </span>
+              )}
+            </div>
+          )}
           <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '4px' }}>
             <span style={badgeStyle} title={`当前作用域：${actionState.scopeLabel}`}>
               {actionState.scopeLabel}
@@ -641,7 +763,12 @@ export function McpTab({ sessionId, query, recommended = [], onInsert, listStyle
                   const showNextReq = recentlyGranted[toolKey] === true
                   const canToggleAlways = supportsToolAlways || typeof tool.alwaysOverride === 'boolean'
                   return (
-                    <div key={`avail-${tool.publicName}`} style={toolRowStyle}>
+                    <div
+                      key={`avail-${tool.publicName}`}
+                      style={toolRowStyle}
+                      data-dsh-mcp-tool={tool.publicName}
+                      data-dsh-mcp-tool-status={tool.status ?? ''}
+                    >
                       <span style={{ display: 'flex', flexDirection: 'column', flex: '1', minWidth: '0' }}>
                         <span style={{ ...titleStyle, fontSize: '13px', lineHeight: '18px' }}>{tool.toolName}</span>
                         {tool.description !== '' && <span style={subtitleStyle}>{tool.description}</span>}
@@ -662,10 +789,11 @@ export function McpTab({ sessionId, query, recommended = [], onInsert, listStyle
                           {tool.alwaysOverride === true ? '取消自动注入' : '单工具自动注入'}
                         </button>
                       )}
-                      {tool.status === 'session_granted' && (
+                      {canRevokeMcpTool(tool.status) && (
                         <button
                           type="button"
                           disabled={busy}
+                          data-dsh-mcp-action="revoke"
                           onClick={(e) => {
                             e.stopPropagation()
                             void handleRevokeTool(server, tool)
@@ -688,7 +816,12 @@ export function McpTab({ sessionId, query, recommended = [], onInsert, listStyle
                   const busy = busyToolKey === toolKey
                   const canToggleAlways = supportsToolAlways || typeof tool.alwaysOverride === 'boolean'
                   return (
-                    <div key={`enable-${tool.publicName}`} style={toolRowStyle}>
+                    <div
+                      key={`enable-${tool.publicName}`}
+                      style={toolRowStyle}
+                      data-dsh-mcp-tool={tool.publicName}
+                      data-dsh-mcp-tool-status={tool.status ?? ''}
+                    >
                       <span style={{ display: 'flex', flexDirection: 'column', flex: '1', minWidth: '0' }}>
                         <span style={{ ...titleStyle, fontSize: '13px', lineHeight: '18px' }}>{tool.toolName}</span>
                         {tool.description !== '' && <span style={subtitleStyle}>{tool.description}</span>}
@@ -709,6 +842,7 @@ export function McpTab({ sessionId, query, recommended = [], onInsert, listStyle
                       <button
                         type="button"
                         disabled={busy}
+                        data-dsh-mcp-action="grant"
                         onClick={(e) => {
                           e.stopPropagation()
                           void handleGrantTool(server, tool)
@@ -722,6 +856,26 @@ export function McpTab({ sessionId, query, recommended = [], onInsert, listStyle
                 })}
               </>
             )}
+            {visibleUnavailable.length > 0 && (
+              <>
+                <div style={toolSubHeaderStyle}>{`仅缓存 · 未观测（${visibleUnavailable.length}）`}</div>
+                {visibleUnavailable.map((tool) => (
+                  <div
+                    key={`unavailable-${tool.publicName}`}
+                    style={toolRowStyle}
+                    data-dsh-mcp-tool={tool.publicName}
+                    data-dsh-mcp-tool-status={tool.status ?? ''}
+                    data-dsh-mcp-tool-unavailable="true"
+                  >
+                    <span style={{ display: 'flex', flexDirection: 'column', flex: '1', minWidth: '0' }}>
+                      <span style={{ ...titleStyle, fontSize: '13px', lineHeight: '18px' }}>{tool.toolName}</span>
+                      {tool.description !== '' && <span style={subtitleStyle}>{tool.description}</span>}
+                    </span>
+                    <span style={badgeStyle}>{formatMcpToolStatusLabel(tool.status)}</span>
+                  </div>
+                ))}
+              </>
+            )}
           </div>
         )}
       </Fragment>
@@ -730,7 +884,15 @@ export function McpTab({ sessionId, query, recommended = [], onInsert, listStyle
 
   return (
     <>
-      <div style={listStyle}>
+      <div
+        data-dsh-mcp-state="ready"
+        data-dsh-mcp-session={sid}
+        data-dsh-mcp-groups={state.groups.length}
+        data-dsh-mcp-servers={state.servers.length}
+        data-dsh-mcp-disabled-servers={disabledServers.length}
+        data-dsh-mcp-tools={state.servers.reduce((sum, server) => sum + (Array.isArray(server?.tools) ? server.tools.length : 0), 0)}
+        style={listStyle}
+      >
         {noMatches ? (
           <div style={statusMessageStyle}>没有匹配的 MCP 组或服务</div>
         ) : (
@@ -795,6 +957,36 @@ export function McpTab({ sessionId, query, recommended = [], onInsert, listStyle
                   <span style={{ opacity: 0.7 }}>{filteredServers.length}</span>
                 </div>
                 {filteredServers.map((s) => renderServerRow(s, 'all'))}
+              </Fragment>
+            )}
+
+            {filteredDisabledServers.length > 0 && (
+              <Fragment>
+                <div style={sectionHeaderStyle}>
+                  <span>已停用（不可启用）</span>
+                  <span style={{ opacity: 0.7 }}>{filteredDisabledServers.length}</span>
+                </div>
+                {filteredDisabledServers.map((s) => {
+                  const displayName = String(s.name ?? '').trim()
+                  return (
+                    <div
+                      key={`disabled-${s.serverName}`}
+                      data-dsh-mcp-disabled-server={s.serverName}
+                      title="已停用，不可在本会话启用"
+                      style={{ ...rowButtonStyle, cursor: 'default' }}
+                    >
+                      <span style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: '2px', flex: '1', minWidth: '0' }}>
+                        <span style={titleStyle}>{s.serverName}</span>
+                        <span style={subtitleStyle}>
+                          {displayName && displayName.toLowerCase() !== String(s.serverName).toLowerCase()
+                            ? `${displayName} · 已停用 · 不可启用`
+                            : '已停用 · 不可启用'}
+                        </span>
+                      </span>
+                      <span style={badgeStyle}>已停用</span>
+                    </div>
+                  )
+                })}
               </Fragment>
             )}
           </>

@@ -818,42 +818,114 @@ export async function handleSkillOp(req, res, url, options = {}) {
   }
 }
 
+/**
+ * Parsed metadata cache for workflow files: directory -> (absolute file ->
+ * { fingerprint, summary }). A workflow JSON is only read and parsed again when
+ * its stat fingerprint (mtime, size, ctime) changes; unchanged files are served
+ * from memory. The directory is still listed and every entry stat'ed on each
+ * scan, and entries that disappeared are dropped, so edits, new files and
+ * deletions are picked up on the next request exactly as before. Historically
+ * every request re-read and re-parsed the whole directory (~480 KB / 31 files
+ * on the reference machine), which is pure duplicate work for the common case.
+ */
+const workflowScanCaches = new Map()
+
+function workflowFingerprint(info) {
+  return `${info.mtimeMs}:${info.size}:${info.ctimeMs}`
+}
+
+function summarizeWorkflow(name, file, workflow) {
+  const nodes = Array.isArray(workflow?.nodes) ? workflow.nodes : []
+  const keywords = [...new Set(nodes.flatMap((node) => [node?.data?.label, node?.data?.description])
+    .filter((value) => typeof value === 'string' && value.trim())
+    .map((value) => value.trim().slice(0, 120)))].slice(0, 20)
+  return {
+    name, file, workflowId: typeof workflow?.workflowId === 'string' ? workflow.workflowId : null, nodeCount: nodes.length,
+    ...(typeof workflow?.description === 'string' && workflow.description.trim()
+      ? { description: workflow.description.trim() } : {}),
+    keywords,
+    isTest: /^verify-/i.test(name) || /^\d+$/.test(name),
+  }
+}
+
 async function scanWorkflows(dir) {
   let entries
   try {
     entries = await readdir(dir, { withFileTypes: true })
   } catch (error) {
-    if (error.code === 'ENOENT') return []
+    if (error.code === 'ENOENT') {
+      workflowScanCaches.delete(dir)
+      return []
+    }
     throw error
   }
-  const workflows = []
-  for (const entry of entries) {
-    if (!entry.isFile() || !entry.name.endsWith('.json')) continue
+  let cache = workflowScanCaches.get(dir)
+  if (cache === undefined) {
+    cache = new Map()
+    workflowScanCaches.set(dir, cache)
+  }
+  const seen = new Set()
+  // Stat and (only when needed) read all entries concurrently: the old
+  // sequential loop paid one filesystem round-trip per file on a cold cache.
+  const scanned = await Promise.all(entries.map(async (entry) => {
+    if (!entry.isFile() || !entry.name.endsWith('.json')) return null
     const file = path.join(dir, entry.name)
-    let workflow
+    seen.add(file)
     let info
     try {
       info = await lstat(file)
-      if (!info.isFile()) continue
-      workflow = JSON.parse(await readFile(file, 'utf8'))
     } catch (error) {
-      if (error instanceof SyntaxError || error.code === 'ENOENT') continue
+      if (error.code === 'ENOENT') return null
       throw error
     }
-    const nodes = Array.isArray(workflow?.nodes) ? workflow.nodes : []
-    const keywords = [...new Set(nodes.flatMap((node) => [node?.data?.label, node?.data?.description])
-      .filter((value) => typeof value === 'string' && value.trim())
-      .map((value) => value.trim().slice(0, 120)))].slice(0, 20)
-    const name = entry.name.slice(0, -5)
-    workflows.push({
-      name, file: entry.name, workflowId: typeof workflow?.workflowId === 'string' ? workflow.workflowId : null, nodeCount: nodes.length,
-      ...(typeof workflow?.description === 'string' && workflow.description.trim()
-        ? { description: workflow.description.trim() } : {}),
-      mtimeMs: info.mtimeMs, updatedAt: new Date(info.mtimeMs).toISOString(), keywords,
-      isTest: /^verify-/i.test(name) || /^\d+$/.test(name),
-    })
+    if (!info.isFile()) return null
+    const fingerprint = workflowFingerprint(info)
+    const cached = cache.get(file)
+    let summary
+    if (cached !== undefined && cached.fingerprint === fingerprint) {
+      summary = cached.summary
+    } else {
+      let workflow
+      try {
+        workflow = JSON.parse(await readFile(file, 'utf8'))
+      } catch (error) {
+        if (error instanceof SyntaxError || error.code === 'ENOENT') {
+          cache.delete(file)
+          return null
+        }
+        throw error
+      }
+      summary = summarizeWorkflow(entry.name.slice(0, -5), entry.name, workflow)
+      cache.set(file, { fingerprint, summary })
+    }
+    return { ...summary, mtimeMs: info.mtimeMs, updatedAt: new Date(info.mtimeMs).toISOString() }
+  }))
+  for (const file of cache.keys()) {
+    if (!seen.has(file)) cache.delete(file)
   }
-  return workflows.sort((a, b) => Number(a.isTest) - Number(b.isTest) || b.mtimeMs - a.mtimeMs || a.name.localeCompare(b.name))
+  return scanned.filter(Boolean)
+    .sort((a, b) => Number(a.isTest) - Number(b.isTest) || b.mtimeMs - a.mtimeMs || a.name.localeCompare(b.name))
+}
+
+/** Admit a host-verified handler peer; only a live owner is accepted. */
+function admitWorkflowsPeer(peer) {
+  if (!peer || typeof peer !== 'object' || peer.principal?.kind !== 'owner') {
+    return {
+      ok: false,
+      status: 403,
+      code: 'OWNER_REQUIRED',
+      error: `Owner peer required, got "${String(peer?.principal?.kind)}".`,
+    }
+  }
+  if (peer.signal?.aborted !== false) {
+    return {
+      ok: false,
+      status: 401,
+      code: 'PEER_INACTIVE',
+      error: 'Host-verified peer is invalid or no longer active.',
+    }
+  }
+  return { ok: true, peer }
 }
 
 /**
@@ -877,7 +949,7 @@ export function apply(ctx, config = {}) {
     })
   }
   ctx.effect(() => {
-    const handler = async (req, res) => {
+    const handler = async (req, res, peer) => {
       try {
         const url = new URL(req.url ?? '/', 'http://dsh')
         if (url.pathname === '/dsh-skill-picker/state') {
@@ -888,16 +960,20 @@ export function apply(ctx, config = {}) {
           await handleSkillOp(req, res, url, routeOptions)
           return
         }
-        // The listing route is read-only, but a ?cwd= path is still a
-        // filesystem probe: admit the owner, then ignore (rather than echo) an
-        // unregistered root so the panel degrades to user-level skills.
-        const admitted = admitOwnerRequest(ctx, req, routeOptions)
-        if (!admitted.ok) {
-          res.writeHead(admitted.status, { 'content-type': 'application/json; charset=utf-8' })
-          res.end(JSON.stringify({ ok: false, code: admitted.code, error: admitted.error }))
-          return
-        }
         if (url.pathname === '/dsh-skill-picker/workflows') {
+          // New hosts verify the peer before dispatch and pass it as the
+          // handler's third argument. Trust that peer only when it is the
+          // owner and its connection is still live; never re-admit it through
+          // `connection.admit`. Older hosts pass no peer, so keep the legacy
+          // admission path for them.
+          const admitted = peer === undefined
+            ? admitOwnerRequest(ctx, req, routeOptions)
+            : admitWorkflowsPeer(peer)
+          if (!admitted.ok) {
+            res.writeHead(admitted.status, { 'content-type': 'application/json; charset=utf-8' })
+            res.end(JSON.stringify({ ok: false, code: admitted.code, error: admitted.error }))
+            return
+          }
           if (req.method !== 'GET' && req.method !== 'HEAD') {
             res.writeHead(405, { 'content-type': 'application/json; charset=utf-8', allow: 'GET, HEAD' })
             res.end(JSON.stringify({ ok: false, error: 'GET and HEAD only' }))
@@ -906,6 +982,15 @@ export function apply(ctx, config = {}) {
           const workflows = await scanWorkflows(config.workflowsDir ?? path.join(dshHome(), 'workflow-lite', 'workflows'))
           res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
           res.end(req.method === 'HEAD' ? undefined : JSON.stringify({ ok: true, workflows }))
+          return
+        }
+        // The listing route is read-only, but a ?cwd= path is still a
+        // filesystem probe: admit the owner, then ignore (rather than echo) an
+        // unregistered root so the panel degrades to user-level skills.
+        const admitted = admitOwnerRequest(ctx, req, routeOptions)
+        if (!admitted.ok) {
+          res.writeHead(admitted.status, { 'content-type': 'application/json; charset=utf-8' })
+          res.end(JSON.stringify({ ok: false, code: admitted.code, error: admitted.error }))
           return
         }
         const cwdParam = url.searchParams.get('cwd') ?? undefined

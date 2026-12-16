@@ -35,11 +35,12 @@ import {
   syncSharedState,
 } from './shared-state.js'
 import { installSlashFuzzy, invalidateSlashSkillCache, slashEnhancementMode, warmSlashSkill } from './slash-source.js'
-import { installMcpSlashSource } from './mcp-slash-source.js'
+import { fetchMcpSlashCatalog, installMcpSlashSource } from './mcp-slash-source.js'
 import { McpTab } from './mcp-tab.jsx'
-import { WF_SMOKE, isTestWorkflow, selectWorkflows, workflowDraft } from './workflows.js'
+import { WF_SMOKE, isTestWorkflow, selectWorkflows, workflowDraft, workflowListErrorMessage } from './workflows.js'
+import { createRecommendationCache, createWorkflowCache, markPanelClick, markPanelRender, runTabResources, scheduleIdleWork, shouldShowWorkflowEmptyState } from './panel-loading.js'
 import { installSkillsManagerBridge } from './skills-manager-bridge.jsx'
-import { formatCatalogRatingBadge } from './skills-manager-bridge-core.js'
+import { createPickerCatalogMatcher, formatCatalogRatingBadge } from './skills-manager-bridge-core.js'
 import {
   applyInvocationPolicyWithLockConfirm,
   fetchBorrowableSkills,
@@ -52,7 +53,6 @@ import {
   grantBorrowableSkill,
   grantSessionSkill,
   loadSessionSkills,
-  matchCatalogSkill,
   normalizeSessionId,
   rememberActiveSessionId,
   revokeBorrowableSkill,
@@ -64,6 +64,38 @@ import {
  * Active session id tracking (`rememberActiveSessionId` / `getActiveSessionId`) lives in
  * `./skill-scope-client.js` so both this UI wiring and Node unit tests share one tracker.
  */
+
+/**
+ * Workflow list cache (stale-while-revalidate), shared by every picker
+ * instance and kept for the lifetime of the page.
+ *
+ * Workflows are global, not session-scoped, and the files are edited outside
+ * the panel. The cache used to live in a component-local ref; when the host
+ * remounts the picker (session switch, slot re-render, reopening the composer)
+ * that ref was thrown away and what the user experiences as a hot reopen did a
+ * full cold request again. This is the whole reason the Workflow tab could
+ * still feel slow after the per-instance cache landed. Module scope survives
+ * remounts, so a hot open shows the list in the same frame and only within-TTL
+ * stale visits trigger a background refresh. A failed refresh keeps the list;
+ * only an actual change replaces it.
+ */
+const workflowListCache = createWorkflowCache({
+  fetchWorkflows: async ({ signal }) => {
+    const response = await fetch('/dsh-skill-picker/workflows', { signal })
+    const body = await response.text().catch(() => '')
+    if (!response.ok) throw new Error(workflowListErrorMessage(response.status, body))
+    let data
+    try {
+      data = JSON.parse(body)
+    } catch {
+      throw new Error(workflowListErrorMessage(response.status, body))
+    }
+    if (!data || !data.ok || !Array.isArray(data.workflows)) {
+      throw new Error(workflowListErrorMessage(response.status, body))
+    }
+    return data.workflows
+  },
+})
 
 // react-dom is optional: every kernel that has the #17 containing-block bug
 // (DSH Desktop 2.0.23+, kernel 0.3.x) exposes it to client plugins, but older
@@ -732,13 +764,18 @@ function WorkflowTab({ query, onInsert, workflows, workflowError, workflowLoadin
   })
   const handoffs = workflowItems.filter(({ name, note }) => name !== WF_SMOKE && `${name} ${note}`.toLowerCase().includes(keyword))
   const items = [...handoffs, ...dynamic]
+  const showEmpty = shouldShowWorkflowEmptyState(items.length, workflowLoading)
   return (
     <div style={listStyle}>
       <div style={statusStyle}>只填入发送框，发送后才执行。</div>
       <label style={statusStyle}><input type="checkbox" checked={showTests} onChange={(event) => setShowTests(event.target.checked)} /> 显示测试图（{testCount}）</label>
       {workflowLoading && <div style={statusStyle}>加载工作流中…</div>}
       {workflowError && <div style={statusStyle}>加载工作流失败：{workflowError}</div>}
-      {items.length === 0 ? <div style={statusStyle}>没有匹配的工作流入口</div> : items.map(({ name, note, draft }) => (
+      {!workflowLoading && !workflowError && keyword === '' && workflows.length === 0 && (
+        <div style={statusStyle} data-dsh-workflow-empty="true">未发现可用的动态工作流（以上为固定入口）</div>
+      )}
+      {showEmpty && <div style={statusStyle}>没有匹配的工作流入口</div>}
+      {!showEmpty && items.map(({ name, note, draft }) => (
         <button
           key={name}
           type="button"
@@ -762,27 +799,11 @@ function WorkflowTab({ query, onInsert, workflows, workflowError, workflowLoadin
 function SkillPickerButton(props) {
   const [open, setOpen] = useState(false)
   const [activeTab, setActiveTab] = useState('skills')
+  const activeTabRef = useRef(activeTab)
+  activeTabRef.current = activeTab
   const [workflows, setWorkflows] = useState([])
   const [workflowError, setWorkflowError] = useState('')
   const [workflowLoading, setWorkflowLoading] = useState(false)
-  useEffect(() => {
-    if (!open) return undefined
-    const controller = new AbortController()
-    let current = true
-    setWorkflowLoading(true)
-    setWorkflowError('')
-    setWorkflows([])
-    fetch('/dsh-skill-picker/workflows', { signal: controller.signal })
-      .then(async (response) => {
-        if (!response.ok) throw new Error(`HTTP ${response.status}`)
-        const data = await response.json()
-        if (!data.ok || !Array.isArray(data.workflows)) throw new Error(data.error || '响应格式错误')
-        if (current) setWorkflows(data.workflows)
-      })
-      .catch((error) => { if (current) setWorkflowError(error.message) })
-      .finally(() => { if (current) setWorkflowLoading(false) })
-    return () => { current = false; controller.abort() }
-  }, [open, activeTab])
   const [recommended, setRecommended] = useState([])
   const [recommendedMcp, setRecommendedMcp] = useState([])
   const [skills, setSkills] = useState(undefined)
@@ -844,6 +865,10 @@ function SkillPickerButton(props) {
   const [activeBundleId, setActiveBundleId] = useState('')
   /** Enriched catalog cards & ratings fetched best-effort from `/dsh-skill-scope/catalog`. */
   const [catalogSkills, setCatalogSkills] = useState([])
+  // Build the catalog lookup index once per catalog change, not once per row:
+  // the Skills list can render hundreds of rows and used to rescan the catalog
+  // for every one of them on every render.
+  const catalogMatcher = React.useMemo(() => createPickerCatalogMatcher(catalogSkills), [catalogSkills])
   const [expandedCardKey, setExpandedCardKey] = useState('')
   const [feedbackBusyId, setFeedbackBusyId] = useState('')
   /** The search field is borderless now, so focus needs its own affordance. */
@@ -877,6 +902,10 @@ function SkillPickerButton(props) {
   const menuRef = useRef(null)
   const itemRefs = useRef([])
   const requestSeqRef = useRef(0)
+  // Reuse `/composer-candidates` while the panel stays open on the same session
+  // + draft: switching Skills ↔ MCP ↔ Workflow must not re-POST it.
+  const recCacheRef = useRef(null)
+  if (recCacheRef.current === null) recCacheRef.current = createRecommendationCache()
   const borrowSeqRef = useRef(0)
   const borrowAbortRef = useRef(null)
   const borrowDebounceRef = useRef(0)
@@ -910,6 +939,75 @@ function SkillPickerButton(props) {
     setPanelBottom(bottom)
     setPanelRight(right)
   }, [])
+
+  /** One subscription per in-flight promise per picker instance. */
+  const workflowWaitersRef = useRef(null)
+  if (workflowWaitersRef.current === null) workflowWaitersRef.current = new WeakSet()
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
+  const requestWorkflows = useCallback((reason = 'tab') => {
+    const result = workflowListCache.request({ reason })
+    // Stale or fresh cached list is applied synchronously; only a cold miss
+    // reports `loading` (and therefore shows the loading line).
+    setWorkflows(result.workflows)
+    setWorkflowLoading(result.loading)
+    if (result.refreshing || result.promise === null) setWorkflowError('')
+    if (result.promise !== null && !workflowWaitersRef.current.has(result.promise)) {
+      workflowWaitersRef.current.add(result.promise)
+      void result.promise.then((outcome) => {
+        if (!mountedRef.current) return
+        // A superseded/aborted response never touches the list or the error.
+        if (!outcome || outcome.aborted || outcome.superseded) return
+        if (outcome.ok) {
+          setWorkflows(outcome.workflows)
+          setWorkflowError('')
+        } else {
+          // Keep the old list visible: a failed refresh must not blank the tab.
+          setWorkflowError(outcome.error)
+        }
+        setWorkflowLoading(false)
+      })
+    }
+  }, [])
+
+  /**
+   * Non-blocking prewarm before the first click on the Workflow tab.
+   *
+   * The old panel fetched the workflow list as soon as it opened (on any tab),
+   * so the first click on 工作流 was instant. When loading became per-tab that
+   * eager fetch was dropped and a cold first click had to wait for the network
+   * again. Prewarm on idle instead: the panel renders on the Skills tab without
+   * waiting, the shared workflow cache dedupes against an immediate click, and
+   * `request()` decides hit / stale background refresh / miss — so opening much
+   * later after the TTL revalidates in the background (cached list stays
+   * visible) instead of serving an expired list or re-sending on every open.
+   *
+   * MCP is prewarmed in the same idle slot on the first panel open only, and
+   * only with a valid session: it reuses `fetchMcpSlashCatalog`'s per-session
+   * cache + in-flight dedupe and only reads the catalog (never grants access).
+   */
+  const prewarmRef = useRef({ mcp: false })
+  const runIdlePrewarm = useCallback(() => {
+    if (!mountedRef.current) return
+    requestWorkflows('prewarm')
+    if (!openRef.current || prewarmRef.current.mcp) return
+    const sid = activeSessionIdRef.current
+    if (sid === undefined || String(sid).trim() === '') return
+    prewarmRef.current.mcp = true
+    void fetchMcpSlashCatalog(sid).catch(() => {})
+  }, [requestWorkflows])
+
+  // Once on mount (before any click) and once on each open, both during idle.
+  // Re-running on open is what refreshes a prewarm that has outlived the TTL;
+  // the cache and the waiter set keep either path from issuing duplicate work.
+  useEffect(() => scheduleIdleWork(runIdlePrewarm), [runIdlePrewarm])
+  useEffect(() => {
+    if (!open) return undefined
+    return scheduleIdleWork(runIdlePrewarm)
+  }, [open, runIdlePrewarm])
 
   useEffect(() => {
     if (!open) return undefined
@@ -1044,11 +1142,20 @@ function SkillPickerButton(props) {
 
   const loadRecommendations = useCallback(async (targetSessionId, draftText) => {
     if (targetSessionId === undefined) return
-    const seq = requestSeqRef.current
-    const { skills: recSkills, mcp: recMcp } = await fetchSessionRecommendations(targetSessionId, draftText)
-    if (seq !== requestSeqRef.current || activeSessionIdRef.current !== targetSessionId) return
-    setRecommended(recSkills)
-    setRecommendedMcp(recMcp)
+    const result = recCacheRef.current.request(targetSessionId, draftText, fetchSessionRecommendations)
+    if (result.action === 'skipped') return
+    if (result.action === 'cached') {
+      setRecommended(result.value.skills)
+      setRecommendedMcp(result.value.mcp)
+      return
+    }
+    const outcome = await result.promise
+    // A response from a superseded key or a previous panel open is dropped; so
+    // is one that belongs to a session the composer has already left.
+    if (!outcome.current || activeSessionIdRef.current !== targetSessionId) return
+    if (!outcome.ok) return
+    setRecommended(outcome.value.skills)
+    setRecommendedMcp(outcome.value.mcp)
   }, [])
 
   const loadCatalog = useCallback(async () => {
@@ -1066,6 +1173,24 @@ function SkillPickerButton(props) {
     }
     setCatalogSkills(res.skills)
   }, [])
+
+  /**
+   * Resources each tab owns, invoked through `runTabResources` so only the
+   * showing tab is ever loaded. MCP is deliberately absent: McpTab fetches its
+   * own catalog and owns its refresh policy, so switching to it must not force
+   * a refresh from here. Workflows ignore `force` — the cache/TTL decides.
+   */
+  const tabHandlersRef = useRef({})
+  tabHandlersRef.current = {
+    workflows: (context) => requestWorkflows(context?.reason ?? 'tab'),
+    skills: (context) => { void load(context?.force === true) },
+    disabled: () => { void loadDisabled() },
+    catalog: () => { void loadCatalog() },
+    recommendations: () => {
+      const targetSessionId = activeSessionIdRef.current
+      if (targetSessionId !== undefined) void loadRecommendations(targetSessionId, draftRef.current)
+    },
+  }
 
   const handleQuickFeedback = async (catalogEntry, action) => {
     const stableSkillId = String(catalogEntry?.stableSkillId ?? '').trim()
@@ -1097,6 +1222,20 @@ function SkillPickerButton(props) {
     )))
     setNotice({ kind: 'ok', text: `已记录对 /${catalogEntry.name} 的评价` })
   }
+
+  // Load ONLY the tab that is actually showing, on panel open and on tab
+  // switch. Session changes are handled by the effect below (with a forced
+  // skills reload) so the two effects never run for the same change.
+  // Recommendation reuse is scoped to one open panel: closing drops it so the
+  // next open refreshes, while every switch inside this open is a cache hit.
+  useEffect(() => {
+    if (!open) recCacheRef.current.reset()
+  }, [open])
+
+  useEffect(() => {
+    if (!open) return
+    runTabResources(activeTab, tabHandlersRef.current, { reason: 'tab' })
+  }, [open, activeTab])
 
   // Clear stale session state immediately when activeSessionId changes, bump the
   // request sequence so late responses are discarded, invalidate `/` cache, and
@@ -1136,12 +1275,9 @@ function SkillPickerButton(props) {
     }
 
     if (openRef.current) {
-      void load(true)
-      void loadDisabled()
-      void loadCatalog()
-      if (activeSessionId !== undefined) {
-        void loadRecommendations(activeSessionId, draftRef.current)
-      }
+      // Only the active tab's resources: staying on the Workflow tab must not
+      // pull skills/catalog/recommendations, and MCP data is owned by McpTab.
+      runTabResources(activeTabRef.current, tabHandlersRef.current, { reason: 'session', force: true })
     }
     return () => {
       borrowAbortRef.current?.abort()
@@ -1479,6 +1615,7 @@ function SkillPickerButton(props) {
 
   const toggle = () => {
     if (!open) {
+      markPanelClick('open', { tab: 'skills' })
       // Measure before opening so the panel is already in place on its first
       // paint (no visible jump).
       measurePanel()
@@ -1500,14 +1637,6 @@ function SkillPickerButton(props) {
       setActiveBundleId('')
       setExpandedCardKey('')
       setActiveTab('skills')
-      setRecommended([])
-      setRecommendedMcp([])
-      void load()
-      void loadDisabled()
-      void loadCatalog()
-      if (activeSessionId !== undefined) {
-        void loadRecommendations(activeSessionId, draftRef.current)
-      }
     }
     setOpen(!open)
   }
@@ -1595,19 +1724,23 @@ function SkillPickerButton(props) {
    *
    * Caught in review the leak: a skill he had closed was still listed under 全部.
    */
-  const activeSkills = filterActiveSkills(skills ?? [], disabledSkills)
-  const skillByName = new Map(activeSkills.map((skill) => [skill.name, skill]))
-  const recItems = filterActiveSkills(
+  // Memoized so state changes unrelated to the Skills list (workflow response,
+  // loading flags, tab switches, MCP state) do not rebuild the ranking and
+  // search results on every render. The Workflow tab still renders this
+  // component, so those lists are computed unconditionally below the hook.
+  const activeSkills = React.useMemo(() => filterActiveSkills(skills ?? [], disabledSkills), [skills, disabledSkills])
+  const skillByName = React.useMemo(() => new Map(activeSkills.map((skill) => [skill.name, skill])), [activeSkills])
+  const recItems = React.useMemo(() => filterActiveSkills(
     recommended.map((rec) => skillByName.get(rec.name) ?? rec),
     disabledSkills,
-  ).slice(0, 5)
-  const baseGroups = groupByPinned(activeSkills, usage, pinned)
-  const groups = recItems.length > 0 && view === 'all' && query.trim() === ''
+  ).slice(0, 5), [recommended, skillByName, disabledSkills])
+  const baseGroups = React.useMemo(() => groupByPinned(activeSkills, usage, pinned), [activeSkills, usage, pinned])
+  const groups = React.useMemo(() => (recItems.length > 0 && view === 'all' && query.trim() === ''
     ? [{ title: '本会话推荐', items: recItems, keyPrefix: 'rec-' }, ...baseGroups]
-    : baseGroups
-  const flat = baseGroups.flatMap((group) => group.items)
+    : baseGroups), [recItems, view, query, baseGroups])
+  const flat = React.useMemo(() => baseGroups.flatMap((group) => group.items), [baseGroups])
 
-  const filtered = (() => {
+  const filtered = React.useMemo(() => {
     const q = query.trim().toLowerCase()
     if (q === '') return flat.slice(0, 60)
     return flat
@@ -1616,27 +1749,27 @@ function SkillPickerButton(props) {
       .sort((a, b) => a.score - b.score || a.index - b.index)
       .slice(0, 60)
       .map((x) => x.skill)
-  })()
+  }, [flat, query])
 
-  const navigableItems = query.trim() === '' && view === 'all' && recItems.length > 0
+  const navigableItems = React.useMemo(() => (query.trim() === '' && view === 'all' && recItems.length > 0
     ? [...recItems, ...filtered]
-    : filtered
+    : filtered), [query, view, recItems, filtered])
 
   // Group titles show only while browsing (no query); searching collapses the
   // list into one flat, pinned-first result set.
   const showTitles = query.trim() === '' && groups.length > 1
-  const filteredNames = new Set(filtered.map((skill) => skill.name))
+  const filteredNames = React.useMemo(() => new Set(filtered.map((skill) => skill.name)), [filtered])
 
   /**
    * The closed-skills view, filtered by the same search box. The official RPC
    * never reports these, so without this view a disabled skill would be
    * unreachable — that is still true, it just lives one click away now.
    */
-  const offFiltered = (() => {
+  const offFiltered = React.useMemo(() => {
     const q = query.trim().toLowerCase()
     if (q === '') return disabledSkills
     return disabledSkills.filter((skill) => matchRank(skill, q) < 4)
-  })()
+  }, [disabledSkills, query])
 
   // Keyboard navigation (#1): reset highlight when the query changes, keep it
   // in range when the result list shrinks, and keep the highlighted row visible.
@@ -1658,11 +1791,35 @@ function SkillPickerButton(props) {
     window.requestAnimationFrame(() => focusComposer(from))
   }
 
+  const selectTab = (next) => {
+    markPanelClick(`tab:${next}`, { from: activeTabRef.current, to: next })
+    // Start a cold workflow request from the click/keystroke handler itself
+    // instead of waiting for the post-commit effect: the request reaches the
+    // host one render earlier. On a hot cache this is a no-op (fresh list, no
+    // fetch); if the tab effect below runs while the request is in flight it
+    // reuses the same promise and subscribes only once.
+    if (next === 'workflow' && openRef.current) requestWorkflows('tab')
+    setActiveTab(next)
+    setQuery('')
+  }
+
+  // Commit-time mark for the tab that just rendered. Together with the click /
+  // request / response marks this gives a switch an end-to-end timeline in the
+  // Performance panel (click → request → response → render).
+  useEffect(() => {
+    if (!open) return
+    markPanelRender(activeTab, {
+      tab: activeTab,
+      skills: Array.isArray(skills) ? skills.length : -1,
+      workflows: workflows.length,
+      loading: activeTab === 'workflow' ? workflowLoading : skills === undefined,
+    })
+  }, [open, activeTab, skills, workflows, workflowLoading])
+
   const onKeyDown = (event) => {
     if (event.key === 'Tab' && activeTab !== 'workflow' && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey) {
       event.preventDefault()
-      setActiveTab(activeTab === 'skills' ? 'mcp' : 'workflow')
-      setQuery('')
+      selectTab(activeTab === 'skills' ? 'mcp' : 'workflow')
       return
     }
     if (event.key === 'Escape') {
@@ -1731,10 +1888,7 @@ function SkillPickerButton(props) {
               type="button"
               role="tab"
               aria-selected={activeTab === 'skills'}
-              onClick={() => {
-                setActiveTab('skills')
-                setQuery('')
-              }}
+              onClick={() => selectTab('skills')}
               style={{ ...tabButtonStyle, ...(activeTab === 'skills' ? tabButtonActiveStyle : {}) }}
             >
               技能
@@ -1743,10 +1897,7 @@ function SkillPickerButton(props) {
               type="button"
               role="tab"
               aria-selected={activeTab === 'mcp'}
-              onClick={() => {
-                setActiveTab('mcp')
-                setQuery('')
-              }}
+              onClick={() => selectTab('mcp')}
               style={{ ...tabButtonStyle, ...(activeTab === 'mcp' ? tabButtonActiveStyle : {}) }}
             >
               MCP
@@ -1755,10 +1906,7 @@ function SkillPickerButton(props) {
               type="button"
               role="tab"
               aria-selected={activeTab === 'workflow'}
-              onClick={() => {
-                setActiveTab('workflow')
-                setQuery('')
-              }}
+              onClick={() => selectTab('workflow')}
               style={{ ...tabButtonStyle, ...(activeTab === 'workflow' ? tabButtonActiveStyle : {}) }}
             >
               工作流
@@ -1779,6 +1927,7 @@ function SkillPickerButton(props) {
             <WorkflowTab query={query} onInsert={insertIntoComposer} workflows={workflows} workflowError={workflowError} workflowLoading={workflowLoading} />
           ) : activeTab === 'mcp' ? (
             <McpTab
+              key={activeSessionId}
               sessionId={activeSessionId}
               query={query}
               recommended={recommendedMcp}
@@ -1836,7 +1985,7 @@ function SkillPickerButton(props) {
                     const isSessionGranted = skill?.sessionGranted === true || isTurnGranted
                     const isNextEffective = skill?.nextRequestEffective === true
                       || (typeof skill?.stableSkillId === 'string' && Boolean(recentlyGrantedSkillIds[skill.stableSkillId]))
-                    const catalogEntry = catalogSkills.length > 0 ? matchCatalogSkill(skill, catalogSkills) : null
+                    const catalogEntry = catalogSkills.length > 0 ? catalogMatcher(skill) : null
                     const ratingBadge = formatCatalogRatingBadge(catalogEntry)
                     const oneLiner = String(catalogEntry?.summaryZh?.oneLiner ?? '').trim()
                     const rowCardKey = `${keyPrefix}${catalogEntry?.stableSkillId || skill.stableSkillId || skill.name}`

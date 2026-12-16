@@ -798,6 +798,12 @@ function buildSkillIndex(list = [], { preferPathFirst = false } = {}) {
   return { byId, byPath, byName, items, size: items.length }
 }
 
+/** Build once per immutable picker catalog, not once per visible skill row. */
+export function createPickerCatalogMatcher(skills) {
+  const index = buildSkillIndex(skills, { preferPathFirst: true })
+  return skill => resolveIndexedCatalogSkill(index, skill)
+}
+
 /** Index-backed equivalent of `matchPolicySkill` (same priority, no scan). */
 function resolveIndexedPolicySkill(index, target = {}) {
   if (!index || index.size === 0) return null
