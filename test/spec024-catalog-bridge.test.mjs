@@ -3,18 +3,24 @@ import { readFile } from 'node:fs/promises'
 import test from 'node:test'
 
 import {
+  drillGitHubSkill,
+  fetchExternalLedger,
   fetchBorrowableSkills,
   fetchSkillCatalog,
   fetchSkillCatalogCompare,
   getActiveSessionId,
+  installOneGitHubSkill,
   matchCatalogSkill,
   rememberActiveSessionId,
   scanSkillCatalog,
+  searchGitHubSkills,
   submitSkillCatalogFeedback,
 } from '../src/client/skill-scope-client.js'
 import {
   BRIDGE_ATTR,
   formatCatalogRatingBadge,
+  formatSummaryProvenance,
+  formatVerifiedBadge,
   installSkillsManagerBridge,
   isUnverifiedCapApplied,
   matchesCatalogFilters,
@@ -630,6 +636,563 @@ test('Spec 024 bridge: 404 catalog unavailable degrades silently while preservin
   } finally {
     dispose()
   }
+})
+
+test('Spec 024 Wave 6 client helpers: GitHub funnel and external ledger helpers are 404-safe', async () => {
+  const originalFetch = globalThis.fetch
+  try {
+    globalThis.fetch = async () => new Response('Not Found', { status: 404, headers: { 'content-type': 'text/plain' } })
+    const ledger = await fetchExternalLedger()
+    assert.equal(ledger.ok, false)
+    assert.equal(ledger.unavailable, true)
+    const searched = await searchGitHubSkills('react hooks')
+    assert.equal(searched.ok, false)
+    assert.equal(searched.unavailable, true)
+    const drilled = await drillGitHubSkill({ repo: 'owner/repo', path: 'skills/demo', q: 'demo' })
+    assert.equal(drilled.ok, false)
+    assert.equal(drilled.unavailable, true)
+    const installed = await installOneGitHubSkill({
+      repo: 'owner/repo',
+      path: 'skills/demo',
+      confirm: true,
+      pin: '0123456789abcdef0123456789abcdef01234567',
+      targetDir: 'managed/skill',
+    })
+    assert.equal(installed.ok, false)
+    assert.equal(installed.unavailable, true)
+
+    const seen = []
+    globalThis.fetch = async (url, init = {}) => {
+      seen.push({ url: String(url), init })
+      return new Response(JSON.stringify({ ok: true, items: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+    const ledgerOk = await fetchExternalLedger()
+    assert.equal(ledgerOk.ok, true)
+    assert.match(seen[0].url, /\/dsh-skill-scope\/catalog\/external-ledger$/)
+    assert.equal(seen[0].init.method, 'GET')
+    assert.equal(seen[0].init.headers['x-dsh-skill-picker'], '1')
+
+    await searchGitHubSkills('react hooks', { limit: 5, offset: 10 })
+    assert.match(seen[1].url, /\/dsh-skill-scope\/catalog\/github-search\?/)
+    assert.match(seen[1].url, /q=react(?:\+|%20)hooks/)
+    assert.match(seen[1].url, /limit=5/)
+    assert.match(seen[1].url, /offset=10/)
+
+    await drillGitHubSkill({ repo: 'owner/repo', path: 'skills/demo', q: 'demo' })
+    assert.match(seen[2].url, /\/dsh-skill-scope\/catalog\/github-drill\?/)
+    assert.match(seen[2].url, /repo=owner(%2F|\/)repo/)
+    assert.match(seen[2].url, /path=skills(%2F|\/)demo/)
+    assert.match(seen[2].url, /q=demo/)
+
+    const installPayload = {
+      repo: 'owner/repo',
+      path: 'skills/demo',
+      confirm: true,
+      pin: '0123456789abcdef0123456789abcdef01234567',
+      targetDir: 'managed/skill',
+    }
+    await installOneGitHubSkill(installPayload)
+    assert.equal(seen[3].init.method, 'POST')
+    assert.match(seen[3].url, /\/dsh-skill-scope\/catalog\/install-one$/)
+    assert.equal(seen[3].init.headers['x-dsh-skill-picker'], '1')
+    assert.deepEqual(JSON.parse(seen[3].init.body), installPayload)
+
+    globalThis.fetch = async () => { throw new Error('network down') }
+    const failed = await searchGitHubSkills('x')
+    assert.equal(failed.ok, false)
+    assert.match(failed.error, /network down/)
+    globalThis.fetch = async () => { const err = new Error('aborted'); err.name = 'AbortError'; throw err }
+    const aborted = await drillGitHubSkill({ repo: 'a/b' })
+    assert.equal(aborted.ok, false)
+    assert.equal(aborted.aborted, true)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('Spec 024 Wave 6 UI: provenance honesty, debounced search, sort, collapsible libraries, stats chips, filter-scoped translate, select-all, and rating detail fields', async () => {
+  const { doc, body, MiniMutationObserver, createElement } = createMiniDom()
+  const fire = (el, type, extra = {}) => {
+    for (const cb of el?.listeners?.get(type) ?? []) {
+      cb({ stopPropagation() {}, preventDefault() {}, target: el, currentTarget: el, ...extra })
+    }
+  }
+  const triggerChange = (el) => fire(el, 'change')
+
+  const makeEntry = ({
+    id, name, project, categoryId, categoryZh, tier, score, usageStatus, verifiedBy, distilledBy, corePurpose, description, tokenCost, rubricBenchmark, domainTrack, grantCount,
+  }) => ({
+    stableSkillId: id,
+    name,
+    source: 'library',
+    projectName: project,
+    categoryId,
+    categoryZh,
+    sourceRootKind: 'library',
+    sourcePath: `C:/skills/${project}/${name}/SKILL.md`,
+    description,
+    tokenCost,
+    usage: { usageCount: usageStatus === 'verified' ? 4 : 0, grantCount },
+    summaryZh: {
+      corePurpose,
+      applicableWhen: 'when relevant',
+      cautionWhen: 'not always',
+      expectedOutput: 'artifact',
+      distilledBy,
+      translated: distilledBy === 'llm',
+    },
+    clusterId: 'cluster-' + name,
+    clusterPeersCount: 0,
+    rating: {
+      sourceScore: score,
+      score,
+      tier,
+      usageStatus,
+      verifiedBy,
+      capApplied: null,
+      rubricBenchmark,
+      domainTrack,
+      domainRubricLabelZh: categoryZh + '赛道',
+      dimensionMax: { trigger: 25, actionability: 35, conciseness: 20, verification: 20 },
+      breakdown: { trigger: 20, actionability: 30, conciseness: 15, verification: 15 },
+      reasons: ['test reason'],
+    },
+    recommendation: 'keep',
+  })
+
+  const catalogEntries = [
+    makeEntry({
+      id: 'library/video-lib/story-director',
+      name: 'story-director',
+      project: 'video-lib',
+      categoryId: 'video-story',
+      categoryZh: '视频与影视分镜',
+      tier: 'S',
+      score: 91,
+      usageStatus: 'unverified',
+      verifiedBy: 'none',
+      distilledBy: 'cockpit-dict',
+      corePurpose: '分镜词典速览',
+      description: 'Video storyboard director skill',
+      tokenCost: 100,
+      rubricBenchmark: 'video/rubric-v2',
+      domainTrack: 'video-story',
+      grantCount: 3,
+    }),
+    makeEntry({
+      id: 'library/bio-lib/chem-dock',
+      name: 'chem-dock',
+      project: 'bio-lib',
+      categoryId: 'research-analysis',
+      categoryZh: '科研与生信计算',
+      tier: 'A',
+      score: 79,
+      usageStatus: 'verified',
+      verifiedBy: 'mnemon',
+      distilledBy: 'llm',
+      corePurpose: '分子对接翻译速览',
+      description: 'Molecular docking workflow',
+      tokenCost: 300,
+      rubricBenchmark: 'bio/rubric-v1',
+      domainTrack: 'research-analysis',
+      grantCount: 0,
+    }),
+    makeEntry({
+      id: 'library/note-lib/alpha-notes',
+      name: 'alpha-notes',
+      project: 'note-lib',
+      categoryId: 'notes',
+      categoryZh: '笔记与知识管理',
+      tier: 'B',
+      score: 70,
+      usageStatus: 'unverified',
+      verifiedBy: 'none',
+      distilledBy: 'heuristic',
+      corePurpose: '卡片笔记规则摘取',
+      description: 'Zettelkasten note taking helper',
+      tokenCost: 50,
+      rubricBenchmark: 'note/rubric',
+      domainTrack: 'notes',
+      grantCount: 1,
+    }),
+  ]
+
+  const copyCatalog = (list) => list.map((s) => ({
+    ...s,
+    rating: { ...s.rating },
+    summaryZh: { ...s.summaryZh },
+  }))
+
+  const section = createElement('div')
+  section.className = 'dssm-section'
+  const source = createElement('div')
+  source.className = 'dssm-source'
+  source.setAttribute('data-source-key', 'library')
+  section.appendChild(source)
+  body.appendChild(section)
+
+  const fetchCatalogCalls = []
+  const scanCalls = []
+  const fetchCatalog = async (filters = {}) => {
+    fetchCatalogCalls.push(filters)
+    const q = String(filters.q ?? '').trim().toLowerCase()
+    const list = catalogEntries.filter((s) => {
+      if (filters.verified === true && s.rating.usageStatus !== 'verified') return false
+      if (filters.unverified === true && s.rating.usageStatus !== 'unverified') return false
+      if (filters.tier && s.rating.tier !== filters.tier) return false
+      if (filters.category && s.categoryId !== filters.category) return false
+      if (filters.project && s.projectName !== filters.project) return false
+      if (q) {
+        const hay = [s.name, s.stableSkillId, s.description, s.summaryZh?.corePurpose, s.projectName].join(' ').toLowerCase()
+        if (!hay.includes(q)) return false
+      }
+      return true
+    })
+    const hasFilter = Boolean(
+      filters.verified === true || filters.unverified === true || filters.tier || filters.category || filters.project || q || filters.clusterAudit,
+    )
+    return {
+      ok: true,
+      ratingSchemaVersion: 2,
+      totalCount: catalogEntries.length,
+      filteredTotal: list.length,
+      filteredCount: list.length,
+      paging: { offset: 0, limit: 60, total: catalogEntries.length, filteredTotal: list.length, hasMore: false, paged: false },
+      skills: copyCatalog(list),
+      ...(hasFilter ? { matchedIds: list.map((s) => s.stableSkillId) } : {}),
+      clusters: {},
+      categories: [
+        { id: 'video-story', labelZh: '视频与影视分镜', count: 1 },
+        { id: 'research-analysis', labelZh: '科研与生信计算', count: 1 },
+        { id: 'notes', labelZh: '笔记与知识管理', count: 1 },
+      ],
+    }
+  }
+
+  let dispose = () => {}
+  try {
+    dispose = installSkillsManagerBridge({
+      doc,
+      root: body,
+      MutationObserverImpl: MiniMutationObserver,
+      getSessionId: () => 'sess-wave6',
+      fetchPolicy: async () => ({
+        ok: true,
+        skills: [],
+        borrowableLibraries: [
+          { name: 'video-lib', count: 1, path: 'C:/skills/video-lib' },
+          { name: 'bio-lib', count: 1, path: 'C:/skills/bio-lib' },
+          { name: 'note-lib', count: 1, path: 'C:/skills/note-lib' },
+        ],
+      }),
+      fetchCatalog,
+      fetchCatalogDetail: async ({ id }) => {
+        const found = catalogEntries.find((s) => s.stableSkillId === id) ?? catalogEntries[0]
+        return { ok: true, id: found.stableSkillId, skill: copyCatalog([found])[0], similarPeers: [] }
+      },
+      scanCatalog: async (payload = {}) => {
+        scanCalls.push(payload)
+        return {
+          ok: true,
+          count: catalogEntries.length,
+          distilled: { distilledCount: 1, remaining: 0, nextCursor: 1 },
+        }
+      },
+      fetchBundles: async () => ({ ok: true, bundles: [] }),
+      saveBundles: async () => ({ ok: true, bundles: [] }),
+      onPolicyChanged: () => {},
+    })
+
+    await tick(80)
+    section.querySelector('.dssm-scope-drawer-head').click()
+    await tick(80)
+
+    const cardIds = () => section.querySelectorAll('[data-dssm-catalog-card]')
+      .map((card) => String(card.getAttribute('data-dssm-catalog-card') ?? ''))
+      .filter(Boolean)
+    const libChips = () => section.querySelectorAll('[data-dssm-lib-filter]')
+    const findLibChip = (name) => libChips().find((chip) => chip.getAttribute('data-dssm-lib-filter') === name)
+    const chip = (value) => section.querySelector(`[data-dssm-catalog-verified-chip="${value}"]`)
+
+    // Gap 7: catalog v2 with domainTrack everywhere must NOT auto-rescan.
+    assert.equal(scanCalls.length, 0, 'complete v2 catalog must not trigger auto rescan')
+    // Unify wording: no legacy 待使用验证 anywhere in the rendered drawer.
+    assert.equal(/待使用验证/.test(section.textContent), false, 'legacy 待使用验证 wording must be gone')
+    assert.match(section.textContent, /未实测|已实测/)
+
+    // Gap 6: stats chips are clickable buttons with counts and aria state.
+    const verifiedChip = chip('verified')
+    const unverifiedChip = chip('unverified')
+    assert.ok(verifiedChip)
+    assert.ok(unverifiedChip)
+    assert.match(verifiedChip.textContent, /已实测 1/)
+    assert.match(unverifiedChip.textContent, /未实测 2/)
+    assert.equal(verifiedChip.getAttribute('aria-pressed'), 'false')
+    assert.equal(unverifiedChip.getAttribute('aria-pressed'), 'false')
+
+    // Gap 2: sort selector exists with all four orderings.
+    const sortSelect = section.querySelector('[data-dssm-catalog-sort="1"]')
+    assert.ok(sortSelect)
+    assert.deepEqual(
+      sortSelect.querySelectorAll('option').map((o) => String(o.value)),
+      ['score', 'tier', 'name', 'tokens'],
+    )
+
+    // Gap 3: library strip starts collapsed, toggles open and stays open with an active lib filter.
+    const libToggle = section.querySelector('[data-dssm-lib-toggle="1"]')
+    const libList = section.querySelector('[data-dssm-lib-list="1"]')
+    assert.ok(libToggle)
+    assert.ok(libList)
+    assert.equal(libToggle.getAttribute('aria-expanded'), 'false')
+    assert.equal(libList.getAttribute('data-dssm-lib-collapsed'), '1')
+    assert.equal(libList.style.display, 'none')
+    libToggle.click()
+    await tick(60)
+    assert.equal(section.querySelector('[data-dssm-lib-toggle="1"]').getAttribute('aria-expanded'), 'true')
+    assert.equal(section.querySelector('[data-dssm-lib-list="1"]').getAttribute('data-dssm-lib-collapsed'), '0')
+
+    findLibChip('video-lib').click()
+    await tick(100)
+    assert.equal(fetchCatalogCalls.at(-1).project, 'video-lib')
+    assert.deepEqual(cardIds(), ['library/video-lib/story-director'])
+    assert.equal(findLibChip('video-lib').getAttribute('aria-pressed'), 'true')
+    assert.equal(section.querySelector('[data-dssm-lib-list="1"]').getAttribute('data-dssm-lib-collapsed'), '0')
+    // Filter state survives a collapse toggle request (active filter keeps chips visible if open).
+    findLibChip('video-lib').click()
+    await tick(100)
+    assert.equal(cardIds().length, 3)
+    assert.equal(findLibChip('video-lib').getAttribute('aria-pressed'), 'false')
+
+    // Gap 6 behavior: unverified chip toggles the filter and active state.
+    chip('unverified').click()
+    await tick(120)
+    assert.equal(cardIds().length, 2)
+    assert.equal(chip('unverified').getAttribute('aria-pressed'), 'true')
+    assert.equal(chip('unverified').classList.contains('active'), true)
+    chip('unverified').click()
+    await tick(120)
+    assert.equal(cardIds().length, 3)
+    assert.equal(chip('unverified').getAttribute('aria-pressed'), 'false')
+
+    chip('verified').click()
+    await tick(120)
+    assert.equal(cardIds().length, 1)
+    assert.equal(cardIds()[0], 'library/bio-lib/chem-dock')
+    assert.equal(chip('verified').getAttribute('aria-pressed'), 'true')
+    assert.equal(fetchCatalogCalls.at(-1).verified, true, 'verified filter must request server-side verified=1')
+    assert.equal(fetchCatalogCalls.at(-1).tier, undefined, 'verified filter must not send a tier param')
+    assert.equal(fetchCatalogCalls.at(-1).unverified, undefined, 'verified filter must not send unverified param')
+    assert.equal(fetchCatalogCalls.at(-1).sort, 'score', 'catalog query must forward the current sort')
+    chip('verified').click()
+    await tick(120)
+    assert.equal(cardIds().length, 3)
+
+    // Gap 2: debounced live input filter + description fallback match.
+    const queryInput = section.querySelector('[data-dssm-catalog-filter="q"]')
+    assert.ok(queryInput)
+    queryInput.value = 'zettelkasten'
+    fire(queryInput, 'input')
+    await tick(30)
+    assert.equal(cardIds().length, 3, 'debounced input must not filter before the debounce window')
+    await tick(240)
+    assert.deepEqual(cardIds(), ['library/note-lib/alpha-notes'], 'live filter must match description text')
+    queryInput.value = ''
+    fire(queryInput, 'input')
+    await tick(260)
+    assert.equal(cardIds().length, 3)
+    assert.equal(matchesCatalogFilters({ name: 'zeta', description: 'Zettelkasten notes' }, { queryFilter: 'zettelkasten' }), true)
+    assert.equal(matchesCatalogFilters({ name: 'zeta', description: 'other text' }, { queryFilter: 'zettelkasten' }), false)
+
+    // Sort by name / tokens.
+    const sort = section.querySelector('[data-dssm-catalog-sort="1"]')
+    sort.value = 'name'
+    triggerChange(sort)
+    await tick(80)
+    assert.equal(fetchCatalogCalls.at(-1).sort, 'name', 'sort change must forward server-side sort=name')
+    assert.deepEqual(cardIds(), [
+      'library/note-lib/alpha-notes',
+      'library/bio-lib/chem-dock',
+      'library/video-lib/story-director',
+    ])
+    section.querySelector('[data-dssm-catalog-sort="1"]').value = 'tokens'
+    triggerChange(section.querySelector('[data-dssm-catalog-sort="1"]'))
+    await tick(80)
+    assert.equal(fetchCatalogCalls.at(-1).sort, 'tokens', 'sort change must forward server-side sort=tokens')
+    assert.deepEqual(cardIds(), [
+      'library/note-lib/alpha-notes',
+      'library/video-lib/story-director',
+      'library/bio-lib/chem-dock',
+    ], 'tokens sort must order by tokenCost ascending')
+    section.querySelector('[data-dssm-catalog-sort="1"]').value = 'score'
+    triggerChange(section.querySelector('[data-dssm-catalog-sort="1"]'))
+    await tick(80)
+
+    // Gap 4: toolbar 中文翻译 passes the currently active filters.
+    findLibChip('video-lib').click()
+    await tick(120)
+    const qInput = section.querySelector('[data-dssm-catalog-filter="q"]')
+    qInput.value = 'story'
+    fire(qInput, 'change')
+    await tick(100)
+    const catSelect = section.querySelectorAll('select')
+      .find((sel) => sel.getAttribute('data-dssm-catalog-filter') === 'category')
+    assert.ok(catSelect, 'category select must exist')
+    catSelect.value = 'video-story'
+    triggerChange(catSelect)
+    await tick(100)
+    chip('unverified').click()
+    await tick(120)
+    section.querySelector('[data-dssm-catalog-distill="1"]').click()
+    await tick(150)
+    const distillPayload = scanCalls.filter((p) => p.distillLlm === true).at(-1)
+    assert.ok(distillPayload, 'clicking 中文翻译 must call scanCatalog with distillLlm')
+    assert.equal(distillPayload.translate, true)
+    assert.equal(distillPayload.category, 'video-story')
+    assert.equal(distillPayload.project, 'video-lib')
+    assert.equal(distillPayload.q, 'story')
+    assert.equal(distillPayload.unverified, true)
+    assert.equal('tier' in distillPayload, false)
+    assert.equal(distillPayload.refreshGitHub, false)
+
+    // Reset filters, then check Gap 5: 全选本页 always rendered.
+    section.querySelector('[data-dssm-catalog-reset="1"]').click()
+    await tick(150)
+    const bulk = section.querySelector('[data-dssm-catalog-bulk-bar="1"]')
+    assert.ok(bulk)
+    const selectAll = bulk.querySelector('[data-dssm-catalog-select-all="1"]')
+    assert.ok(selectAll, '全选本页 must be rendered even with zero selection')
+    assert.equal(selectAll.textContent, '全选本页')
+    assert.equal(bulk.querySelector('[data-dssm-catalog-translate-selected="1"]'), null)
+    assert.match(bulk.textContent, /已选 0 项/)
+    selectAll.click()
+    await tick(80)
+    const bulkAfter = section.querySelector('[data-dssm-catalog-bulk-bar="1"]')
+    assert.ok(bulkAfter.querySelector('[data-dssm-catalog-select-all="1"]'))
+    assert.ok(bulkAfter.querySelector('[data-dssm-catalog-translate-selected="1"]'), 'bulk translate appears once items are selected')
+    assert.match(bulkAfter.textContent, /已选 3 项/)
+    bulkAfter.querySelector('[data-dssm-catalog-select-clear="1"]').click()
+    await tick(80)
+    assert.ok(section.querySelector('[data-dssm-catalog-bulk-bar="1"]').querySelector('[data-dssm-catalog-select-all="1"]'))
+    assert.equal(section.querySelector('[data-dssm-catalog-bulk-bar="1"]').querySelector('[data-dssm-catalog-translate-selected="1"]'), null)
+
+    // Gap 1 + provenance: rating detail fields and honest Chinese summary provenance.
+    assert.equal(formatSummaryProvenance('native-zh'), '原生中文')
+    assert.equal(formatSummaryProvenance('cockpit-dict'), '词典')
+    assert.equal(formatSummaryProvenance('llm'), 'LLM 翻译')
+    assert.equal(formatSummaryProvenance('translate'), '机器翻译')
+    assert.equal(formatSummaryProvenance('heuristic'), '规则摘取')
+    assert.equal(formatSummaryProvenance('user-note'), '人工备注')
+    assert.equal(formatSummaryProvenance(''), '')
+    assert.equal(formatVerifiedBadge({ rating: { usageStatus: 'verified' } }).label, '已实测')
+    assert.equal(formatVerifiedBadge({ rating: { usageStatus: 'unverified' } }).label, '未实测')
+
+    section.querySelector('[data-dssm-catalog-open="library/video-lib/story-director"]').click()
+    await tick(120)
+    let inspect = section.querySelector('[data-dssm-catalog-inspect="library/video-lib/story-director"]')
+    assert.ok(inspect)
+    assert.match(inspect.querySelector('[data-dssm-rating-benchmark="1"]').textContent, /video\/rubric-v2/)
+    assert.match(inspect.querySelector('[data-dssm-rating-domain-track="1"]').textContent, /video-story/)
+    assert.match(inspect.querySelector('[data-dssm-rating-verified-by="1"]').textContent, /none/)
+    assert.match(inspect.querySelector('[data-dssm-rating-grant-count="1"]').textContent, /3/)
+    const dictProv = inspect.querySelector('[data-dssm-summary-provenance="cockpit-dict"]')
+    assert.ok(dictProv, 'dictionary distilled summary must render a provenance tag')
+    assert.match(dictProv.textContent, /词典/)
+    assert.equal(/LLM 翻译/.test(dictProv.textContent), false, 'dictionary hit must never be labeled LLM 翻译')
+
+    section.querySelector('[data-dssm-catalog-open="library/bio-lib/chem-dock"]').click()
+    await tick(120)
+    inspect = section.querySelector('[data-dssm-catalog-inspect="library/bio-lib/chem-dock"]')
+    assert.ok(inspect)
+    assert.match(inspect.querySelector('[data-dssm-rating-benchmark="1"]').textContent, /bio\/rubric-v1/)
+    assert.match(inspect.querySelector('[data-dssm-rating-domain-track="1"]').textContent, /research-analysis/)
+    assert.match(inspect.querySelector('[data-dssm-rating-verified-by="1"]').textContent, /mnemon/)
+    assert.match(inspect.querySelector('[data-dssm-rating-grant-count="1"]').textContent, /0/)
+    const llmProv = inspect.querySelector('[data-dssm-summary-provenance="llm"]')
+    assert.ok(llmProv)
+    assert.match(llmProv.textContent, /LLM 翻译/)
+
+    section.querySelector('[data-dssm-catalog-open="library/note-lib/alpha-notes"]').click()
+    await tick(120)
+    inspect = section.querySelector('[data-dssm-catalog-inspect="library/note-lib/alpha-notes"]')
+    assert.ok(inspect)
+    const heuristicProv = inspect.querySelector('[data-dssm-summary-provenance="heuristic"]')
+    assert.ok(heuristicProv)
+    assert.match(heuristicProv.textContent, /规则摘取/)
+  } finally {
+    dispose()
+  }
+})
+
+test('Spec 024 Wave 6 gap 7: auto rescan triggers for v1 schema or missing rating.domainTrack and stays safe for legacy doubles', async () => {
+  const runCase = async (catalog) => {
+    const { doc, body, MiniMutationObserver, createElement } = createMiniDom()
+    const section = createElement('div')
+    section.className = 'dssm-section'
+    body.appendChild(section)
+    const scans = []
+    const dispose = installSkillsManagerBridge({
+      doc,
+      root: body,
+      MutationObserverImpl: MiniMutationObserver,
+      fetchPolicy: async () => ({ ok: true, skills: [], borrowableLibraries: [] }),
+      fetchBundles: async () => ({ ok: true, bundles: [] }),
+      fetchCatalog: async () => catalog,
+      scanCatalog: async (payload) => { scans.push(payload); return { ok: true } },
+      onPolicyChanged: () => {},
+    })
+    await tick(100)
+    dispose()
+    return scans
+  }
+
+  const silent = { refreshGitHub: false, translate: false, distillLlm: false }
+
+  const v2MissingTrack = await runCase({
+    ok: true,
+    ratingSchemaVersion: 2,
+    skills: [{ stableSkillId: 'x/a', name: 'a', rating: { tier: 'A', score: 80, usageStatus: 'unverified' } }],
+  })
+  assert.equal(v2MissingTrack.length, 1, 'v2 catalog missing rating.domainTrack must trigger one silent rescan')
+  assert.deepEqual(v2MissingTrack[0], silent)
+
+  const v2Complete = await runCase({
+    ok: true,
+    ratingSchemaVersion: 2,
+    skills: [{ stableSkillId: 'x/a', name: 'a', rating: { tier: 'A', score: 80, usageStatus: 'unverified', domainTrack: 'general' } }],
+  })
+  assert.equal(v2Complete.length, 0, 'complete v2 catalog must not rescan')
+
+  const v1 = await runCase({
+    ok: true,
+    ratingSchemaVersion: 1,
+    skills: [{ stableSkillId: 'x/a', name: 'a', rating: { tier: 'A', score: 80, usageStatus: 'unverified', domainTrack: 'general' } }],
+  })
+  assert.equal(v1.length, 1)
+  assert.deepEqual(v1[0], silent)
+
+  const noVersion = await runCase({
+    ok: true,
+    skills: [{ stableSkillId: 'x/a', name: 'a', rating: { tier: 'A', score: 80, usageStatus: 'unverified' } }],
+  })
+  assert.equal(noVersion.length, 0, 'legacy doubles without ratingSchemaVersion must not rescan')
+
+  const noRating = await runCase({
+    ok: true,
+    ratingSchemaVersion: 2,
+    skills: [{ stableSkillId: 'x/a', name: 'a' }],
+  })
+  assert.equal(noRating.length, 0, 'entries without rating must not trigger rescan')
+
+  const notOk = await runCase({
+    ok: false,
+    unavailable: true,
+    ratingSchemaVersion: 1,
+    skills: [{ stableSkillId: 'x/a', name: 'a', rating: { tier: 'A', score: 80, usageStatus: 'unverified' } }],
+  })
+  assert.equal(notOk.length, 0, '404 / ok:false fallback must stay silent')
 })
 
 test('Spec 024 build artifact: built lib/client.js includes catalog client & bridge UI', async () => {
@@ -2312,5 +2875,311 @@ test('Spec 024 v2 P1-5: overlapping 新建 on empty day mints pack-YYYYMMDD / -2
     assert.deepEqual(bundlesState.find((b) => b.id === `${todayBase}-4`)?.skills, ['library/video-lib/story-director'])
   } finally {
     dispose()
+  }
+})
+
+test('Spec 024 Wave 6 gap fix: fetchSkillCatalog forwards verified=1 and sort=tokens', async () => {
+  const originalFetch = globalThis.fetch
+  const seen = []
+  try {
+    globalThis.fetch = async (url) => {
+      seen.push(String(url))
+      return new Response(JSON.stringify({ ok: true, skills: [], categories: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+    await fetchSkillCatalog({ verified: true, sort: 'tokens', limit: 20, offset: 40 })
+    const first = new URL(seen[0], 'http://localhost')
+    assert.equal(first.searchParams.get('verified'), '1')
+    assert.equal(first.searchParams.get('sort'), 'tokens')
+    assert.equal(first.searchParams.get('limit'), '20')
+    assert.equal(first.searchParams.get('offset'), '40')
+
+    await fetchSkillCatalog({ sort: 'not-a-sort' })
+    const second = new URL(seen[1], 'http://localhost')
+    assert.equal(second.searchParams.has('sort'), false, 'unknown sort must not be forwarded')
+    assert.equal(second.searchParams.has('verified'), false)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('Spec 024 Wave 6 gap fix: usage.grantCount renders in the rating detail panel', async () => {
+  const { doc, body, MiniMutationObserver, createElement } = createMiniDom()
+  const section = createElement('div')
+  section.className = 'dssm-section'
+  const source = createElement('div')
+  source.className = 'dssm-source'
+  source.setAttribute('data-source-key', 'library')
+  section.appendChild(source)
+  body.appendChild(section)
+
+  const entry = {
+    stableSkillId: 'library/demo/usage-grant',
+    name: 'usage-grant',
+    source: 'library',
+    projectName: 'demo',
+    categoryId: 'demo',
+    categoryZh: '示例',
+    description: 'usage grant count demo',
+    tokenCost: 100,
+    rating: {
+      sourceScore: 82,
+      score: 82,
+      tier: 'A',
+      usageStatus: 'verified',
+      verifiedBy: 'mnemon',
+      capApplied: null,
+      rubricBenchmark: 'demo/rubric-v2',
+      domainTrack: 'demo',
+      reasons: ['test reason'],
+      dimensionMax: { trigger: 25, actionability: 35, conciseness: 20, verification: 20 },
+      breakdown: { trigger: 20, actionability: 30, conciseness: 15, verification: 15 },
+    },
+    usage: { usageCount: 4, grantCount: 7 },
+    summaryZh: { corePurpose: '验证 usage.grantCount 展示', distilledBy: 'native-zh' },
+  }
+
+  const dispose = installSkillsManagerBridge({
+    doc,
+    root: body,
+    MutationObserverImpl: MiniMutationObserver,
+    fetchPolicy: async () => ({ ok: true, skills: [], borrowableLibraries: [] }),
+    fetchCatalog: async () => ({
+      ok: true,
+      ratingSchemaVersion: 2,
+      totalCount: 1,
+      filteredTotal: 1,
+      filteredCount: 1,
+      paging: { offset: 0, limit: 60, total: 1, filteredTotal: 1, hasMore: false, paged: false },
+      skills: [entry],
+      clusters: {},
+      categories: [{ id: 'demo', labelZh: '示例' }],
+    }),
+    fetchCatalogDetail: async ({ id }) => ({ ok: true, id, skill: entry, similarPeers: [] }),
+    fetchBundles: async () => ({ ok: true, bundles: [] }),
+    saveBundles: async () => ({ ok: true, bundles: [] }),
+    onPolicyChanged: () => {},
+  })
+
+  try {
+    await tick(60)
+    section.querySelector('.dssm-scope-drawer-head').click()
+    await tick(80)
+    section.querySelector('[data-dssm-catalog-open="library/demo/usage-grant"]').click()
+    await tick(100)
+    const inspect = section.querySelector('[data-dssm-catalog-inspect="library/demo/usage-grant"]')
+    assert.ok(inspect)
+    const grantEl = inspect.querySelector('[data-dssm-rating-grant-count="1"]')
+    assert.ok(grantEl, 'usage.grantCount must render a rating detail span')
+    assert.match(grantEl.textContent, /借用授权次数 7/)
+  } finally {
+    dispose()
+  }
+})
+
+test('Spec 024 Wave 6 gap fix: external search / ledger tab drives GitHub funnel with explicit SHA install and 404 fallback', async () => {
+  const { doc, body, MiniMutationObserver, createElement } = createMiniDom()
+  const section = createElement('div')
+  section.className = 'dssm-section'
+  const source = createElement('div')
+  source.className = 'dssm-source'
+  source.setAttribute('data-source-key', 'library')
+  section.appendChild(source)
+  body.appendChild(section)
+
+  const entry = {
+    stableSkillId: 'library/demo/catalog-item',
+    name: 'catalog-item',
+    source: 'library',
+    projectName: 'demo',
+    categoryId: 'demo',
+    categoryZh: '示例',
+    description: 'catalog item',
+    tokenCost: 100,
+    rating: {
+      sourceScore: 82,
+      score: 82,
+      tier: 'A',
+      usageStatus: 'verified',
+      verifiedBy: 'mnemon',
+      capApplied: null,
+      rubricBenchmark: 'demo/rubric-v2',
+      domainTrack: 'demo',
+      reasons: ['test reason'],
+    },
+    usage: { usageCount: 2, grantCount: 0 },
+    summaryZh: { corePurpose: '外部搜索宿主目录', distilledBy: 'native-zh' },
+  }
+
+  const originalFetch = globalThis.fetch
+  const requests = []
+  let fail404 = false
+  let fetchCatalogCount = 0
+  globalThis.fetch = async (url, init = {}) => {
+    const target = new URL(String(url), 'http://localhost')
+    requests.push({
+      url: String(url),
+      pathname: target.pathname,
+      params: target.searchParams,
+      method: init.method ?? 'GET',
+      headers: init.headers ?? {},
+      body: typeof init.body === 'string' ? JSON.parse(init.body) : init.body,
+    })
+    if (fail404 && /\/(github-search|github-drill|external-ledger|install-one)$/.test(target.pathname)) {
+      return new Response('Not Found', { status: 404, headers: { 'content-type': 'text/plain' } })
+    }
+    const json = (data) => new Response(JSON.stringify(data), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    })
+    if (target.pathname.endsWith('/catalog/external-ledger')) {
+      return json({
+        ok: true,
+        items: [{ name: 'gh-skill', repo: 'owner/repo', path: 'skills/demo', uses: 3, promoteSuggested: true }],
+      })
+    }
+    if (target.pathname.endsWith('/catalog/github-search')) {
+      return json({
+        ok: true,
+        items: [{ skillName: 'gh-skill', repo: 'owner/repo', path: 'skills/demo', description: 'demo skill' }],
+      })
+    }
+    if (target.pathname.endsWith('/catalog/github-drill')) {
+      return json({
+        ok: true,
+        preview: { name: 'gh-skill', repo: 'owner/repo', path: 'skills/demo', skillMd: '# gh-skill', files: ['SKILL.md'] },
+      })
+    }
+    if (target.pathname.endsWith('/catalog/install-one')) {
+      return json({ ok: true, installed: { repo: 'owner/repo', path: 'skills/demo' } })
+    }
+    return new Response(JSON.stringify({ ok: false, error: 'unexpected ' + target.pathname }), {
+      status: 500,
+      headers: { 'content-type': 'application/json' },
+    })
+  }
+
+  const dispose = installSkillsManagerBridge({
+    doc,
+    root: body,
+    MutationObserverImpl: MiniMutationObserver,
+    fetchPolicy: async () => ({ ok: true, skills: [], borrowableLibraries: [] }),
+    fetchCatalog: async () => {
+      fetchCatalogCount += 1
+      return {
+        ok: true,
+        ratingSchemaVersion: 2,
+        totalCount: 1,
+        filteredTotal: 1,
+        filteredCount: 1,
+        paging: { offset: 0, limit: 60, total: 1, filteredTotal: 1, hasMore: false, paged: false },
+        skills: [entry],
+        clusters: {},
+        categories: [{ id: 'demo', labelZh: '示例' }],
+      }
+    },
+    fetchCatalogDetail: async ({ id }) => ({ ok: true, id, skill: entry, similarPeers: [] }),
+    fetchBundles: async () => ({ ok: true, bundles: [] }),
+    saveBundles: async () => ({ ok: true, bundles: [] }),
+    onPolicyChanged: () => {},
+  })
+
+  try {
+    await tick(60)
+    section.querySelector('.dssm-scope-drawer-head').click()
+    await tick(80)
+    const tab = section.querySelector('[data-dssm-external-tab]')
+    assert.ok(tab, 'external search / ledger tab must render in the catalog drawer')
+    assert.equal(tab.getAttribute('aria-expanded'), 'false')
+    tab.click()
+    await tick(120)
+    assert.equal(section.querySelector('[data-dssm-external-tab]').getAttribute('aria-expanded'), 'true')
+
+    const ledgerReq = requests.find((r) => r.pathname.endsWith('/catalog/external-ledger'))
+    assert.ok(ledgerReq, 'opening the external tab must load the external ledger')
+    assert.equal(ledgerReq.method, 'GET')
+    const ledgerItem = section.querySelector('[data-dssm-external-ledger-item]')
+    assert.ok(ledgerItem)
+    assert.equal(ledgerItem.getAttribute('data-external-uses'), '3')
+    assert.equal(ledgerItem.getAttribute('data-promote-suggested'), 'true')
+    assert.match(ledgerItem.textContent, /gh-skill/)
+    const promoteBadge = ledgerItem.querySelector('[data-dssm-external-promote-suggested="1"]')
+    assert.ok(promoteBadge)
+    assert.equal(promoteBadge.textContent, '建议转本地')
+
+    const searchInput = section.querySelector('[data-dssm-external-search-input]')
+    assert.ok(searchInput)
+    searchInput.value = 'react hooks'
+    section.querySelector('[data-dssm-external-search]').click()
+    await tick(100)
+    const searchReq = requests.find((r) => r.pathname.endsWith('/catalog/github-search'))
+    assert.ok(searchReq)
+    assert.equal(searchReq.params.get('q'), 'react hooks')
+    const resultRow = section.querySelector('[data-dssm-external-result]')
+    assert.ok(resultRow)
+    assert.match(resultRow.textContent, /gh-skill/)
+    assert.match(resultRow.textContent, /owner\/repo/)
+    assert.match(resultRow.textContent, /skills\/demo/)
+
+    section.querySelector('[data-dssm-external-preview]').click()
+    await tick(120)
+    const drillReq = requests.find((r) => r.pathname.endsWith('/catalog/github-drill'))
+    assert.ok(drillReq)
+    assert.equal(drillReq.params.get('repo'), 'owner/repo')
+    assert.equal(drillReq.params.get('path'), 'skills/demo')
+    assert.equal(drillReq.params.get('q'), 'react hooks')
+    const previewBox = section.querySelector('[data-dssm-external-preview-box]')
+    assert.ok(previewBox)
+    assert.match(previewBox.textContent, /只读预览/)
+    assert.match(previewBox.textContent, /# gh-skill/)
+    assert.equal(section.querySelector('[data-dssm-external-install-repo]').value, 'owner/repo')
+    assert.equal(section.querySelector('[data-dssm-external-install-path]').value, 'skills/demo')
+
+    section.querySelector('[data-dssm-external-install-pin]').value = 'main'
+    section.querySelector('[data-dssm-external-install-btn]').click()
+    await tick(80)
+    assert.equal(
+      requests.filter((r) => r.pathname.endsWith('/catalog/install-one')).length,
+      0,
+      'mutable branch names must never be accepted as install pin',
+    )
+    assert.match(section.querySelector('[data-dssm-external-install-error]').textContent, /commit SHA/)
+
+    const pin = '0123456789abcdef0123456789abcdef01234567'
+    const catalogBeforeInstall = fetchCatalogCount
+    section.querySelector('[data-dssm-external-install-pin]').value = pin
+    section.querySelector('[data-dssm-external-install-target]').value = 'managed/demo'
+    section.querySelector('[data-dssm-external-install-btn]').click()
+    await tick(220)
+    const installReq = requests.filter((r) => r.pathname.endsWith('/catalog/install-one')).at(-1)
+    assert.ok(installReq, 'explicit SHA install must call installOneGitHubSkill')
+    assert.equal(installReq.method, 'POST')
+    assert.equal(installReq.headers['x-dsh-skill-picker'], '1')
+    assert.deepEqual(installReq.body, {
+      repo: 'owner/repo',
+      path: 'skills/demo',
+      confirm: true,
+      pin,
+      targetDir: 'managed/demo',
+    })
+    assert.ok(fetchCatalogCount > catalogBeforeInstall, 'successful install must refresh the catalog')
+    assert.match(section.querySelector('[data-dssm-external-status]')?.textContent ?? '', /已安装/)
+
+    fail404 = true
+    section.querySelector('[data-dssm-external-ledger-refresh]').click()
+    await tick(100)
+    assert.match(section.querySelector('[data-dssm-external-ledger-error]')?.textContent ?? '', /404/)
+    const searchInput404 = section.querySelector('[data-dssm-external-search-input]')
+    assert.ok(searchInput404, 'Manager drawer must stay usable after a 404 ledger failure')
+    searchInput404.value = 'react hooks'
+    section.querySelector('[data-dssm-external-search]').click()
+    await tick(100)
+    assert.match(section.querySelector('[data-dssm-external-error]')?.textContent ?? '', /404/)
+    assert.ok(section.querySelector('[data-dssm-external-panel]'), '404 external search must not break the catalog drawer')
+  } finally {
+    dispose()
+    globalThis.fetch = originalFetch
   }
 })

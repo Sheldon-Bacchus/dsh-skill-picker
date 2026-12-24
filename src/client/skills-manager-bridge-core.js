@@ -24,6 +24,10 @@ import {
   setSkillInvocationPolicy,
   submitSkillCatalogFeedback,
   updateSkillBundles,
+  drillGitHubSkill as drillGitHubSkillRequest,
+  fetchExternalLedger as fetchExternalLedgerRequest,
+  installOneGitHubSkill as installOneGitHubSkillRequest,
+  searchGitHubSkills as searchGitHubSkillsRequest,
 } from './skill-scope-client.js'
 import { invalidateSlashSkillCache } from './slash-source.js'
 
@@ -307,7 +311,7 @@ export function formatCatalogRatingBadge(catalogEntry) {
   const unverified = r.usageStatus === 'unverified'
   const sourceScore = Number.isFinite(r.sourceScore) ? Math.round(r.sourceScore) : '-'
   const usageLabel = unverified
-    ? '待使用验证'
+    ? '未实测'
     : (Number.isFinite(r.usageScore) ? String(Math.round(r.usageScore)) : '-')
   const feedbackLabel = Number.isFinite(r.feedbackScore) ? String(Math.round(r.feedbackScore)) : '-'
   const reasons = Array.isArray(r.reasons) ? r.reasons.filter(Boolean) : []
@@ -317,7 +321,7 @@ export function formatCatalogRatingBadge(catalogEntry) {
     `来源 ${sourceScore} / 使用 ${usageLabel} / 反馈 ${feedbackLabel}`,
   ]
   if (reasonText) parts.push(reasonText)
-  if (unverified && !reasonText.includes('待使用验证')) parts.push('待使用验证')
+  if (unverified && !reasonText.includes('未实测')) parts.push('未实测')
   return {
     tier,
     score,
@@ -328,6 +332,40 @@ export function formatCatalogRatingBadge(catalogEntry) {
     label: `[${tier}]`,
     title: parts.join(' · '),
   }
+}
+
+/**
+ * Honest provenance label for a Chinese summary (`summaryZh.distilledBy`).
+ * A dictionary hit (词典) must never be presented as a full LLM translation.
+ */
+export function formatSummaryProvenance(distilledBy) {
+  const key = String(distilledBy ?? '').trim().toLowerCase()
+  const map = {
+    'native-zh': '原生中文',
+    'cockpit-dict': '词典',
+    'llm': 'LLM 翻译',
+    'translate': '机器翻译',
+    'heuristic': '规则摘取',
+    'user-note': '人工备注',
+  }
+  return map[key] ?? ''
+}
+
+function formatRatingDetailValue(value) {
+  if (value === undefined || value === null || value === '') return ''
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+    return String(value)
+  }
+  if (typeof value === 'object') {
+    const label = value.labelZh ?? value.label ?? value.name ?? value.id ?? value.title ?? value.by ?? value.reason
+    if (typeof label === 'string' && label.trim() !== '') return label.trim()
+    try {
+      return JSON.stringify(value)
+    } catch {
+      return String(value)
+    }
+  }
+  return String(value)
 }
 
 /**
@@ -471,6 +509,9 @@ export function matchesCatalogFilters(catalogEntry, filters = {}, clusters = {})
 
   if (tierFilter === 'unverified') {
     if (catalogEntry.rating?.usageStatus !== 'unverified') return false
+  } else if (tierFilter === 'verified') {
+    const r = catalogEntry.rating ?? {}
+    if (!(r.usageStatus === 'verified' || r.verified === true) || isUnverifiedCapApplied(catalogEntry)) return false
   } else if (tierFilter !== '') {
     if (String(catalogEntry.rating?.tier ?? '').toUpperCase() !== tierFilter.toUpperCase()) return false
   }
@@ -483,6 +524,7 @@ export function matchesCatalogFilters(catalogEntry, filters = {}, clusters = {})
     const hay = [
       catalogEntry.name,
       catalogEntry.stableSkillId,
+      catalogEntry.description,
       catalogEntry.summaryZh?.oneLiner,
       catalogEntry.summaryZh?.corePurpose,
       catalogEntry.categoryZh,
@@ -1148,6 +1190,37 @@ function renderRatingPanel(doc, entry) {
   }
   panel.appendChild(headline)
 
+  // Honest rating provenance/context fields: rubric benchmark, domain track,
+  // who verified the usage and how many grants were issued. Each is rendered
+  // only when the catalog actually published it.
+  const detailFields = [
+    ['rubricBenchmark', '对标基准', 'data-dssm-rating-benchmark'],
+    ['domainTrack', '赛道', 'data-dssm-rating-domain-track'],
+    ['verifiedBy', '实测来源', 'data-dssm-rating-verified-by'],
+    ['grantCount', '借用授权次数', 'data-dssm-rating-grant-count'],
+  ]
+  const detailParts = []
+  for (const [key, label, attr] of detailFields) {
+    const raw = key === 'grantCount'
+      ? (entry?.usage?.grantCount ?? entry?.rating?.grantCount ?? entry?.grantCount)
+      : (r[key] !== undefined && r[key] !== null ? r[key] : entry?.[key])
+    const text = formatRatingDetailValue(raw)
+    if (text === '') continue
+    detailParts.push([label + ' ' + text, attr])
+  }
+  if (detailParts.length > 0) {
+    const detailEl = doc.createElement('div')
+    detailEl.className = 'dssm-rating-details'
+    detailEl.setAttribute('data-dssm-rating-details', '1')
+    for (const [text, attr] of detailParts) {
+      const span = makeTextEl(doc, 'span', 'dssm-rating-detail', text)
+      span.setAttribute(attr, '1')
+      if (span.style) span.style.opacity = '0.82'
+      detailEl.appendChild(span)
+    }
+    panel.appendChild(detailEl)
+  }
+
   const dims = extractRatingDimensions(entry)
   if (dims.length > 0) {
     const bars = doc.createElement('div')
@@ -1481,6 +1554,13 @@ function renderInspectCard(doc, {
   if (activeTab === 'overview') {
     const s = selectedSkill.summaryZh ?? {}
     const corePurpose = s.corePurpose || s.oneLiner
+    const provenanceLabel = formatSummaryProvenance(s.distilledBy ?? selectedSkill.summaryZhDistilledBy)
+    if (provenanceLabel !== '') {
+      const provTag = makeTextEl(doc, 'span', 'dssm-summary-provenance', '速览来源：' + provenanceLabel)
+      provTag.setAttribute('data-dssm-summary-provenance', String(s.distilledBy ?? selectedSkill.summaryZhDistilledBy))
+      if (provTag.style) provTag.style.opacity = '0.82'
+      tabBody.appendChild(provTag)
+    }
     // 「一句话定位」was pure noise once skills are grouped by library/category:
     // it re-printed the English description. Only the five actionable fields stay.
     appendKvRow(doc, tabBody, '核心用途', corePurpose || '暂无中文速览，可点击「翻译此卡」生成')
@@ -1627,7 +1707,7 @@ function renderInspectCard(doc, {
     const mn = selectedSkill.mnemon
     const sig = mn?.signals ?? {}
     const mnParts = [
-      r.usageStatus === 'unverified' ? '待使用验证' : ('已验证（' + (r.usageCount ?? 0) + ' 次）'),
+      r.usageStatus === 'unverified' ? '未实测' : ('已实测（' + (r.usageCount ?? 0) + ' 次）'),
       Number.isFinite(mn?.trajectoryCount) ? 'Mnemon 轨迹 ' + mn.trajectoryCount : '',
       Number.isFinite(mn?.evalScore) ? '回测 ' + mn.evalScore + ' 分' : '',
       (sig.success ?? 0) > 0 ? '成功 +' + sig.success : '',
@@ -1643,6 +1723,71 @@ function renderInspectCard(doc, {
 
   card.appendChild(tabBody)
   return card
+}
+
+function normalizeExternalCandidate(raw) {
+  const item = raw && typeof raw === 'object' ? raw : {}
+  const firstString = (...vals) => {
+    for (const value of vals) {
+      if (typeof value === 'string' && value.trim() !== '') return value.trim()
+    }
+    return ''
+  }
+  return {
+    repo: firstString(item.repo, item.repoFullName, item.fullName, item.full_name, item.ownerRepo, item.owner_repo),
+    path: firstString(item.path, item.skillPath, item.skill_path, item.dir, item.directory),
+    name: firstString(item.skillName, item.skill_name, item.name, item.skill, item.id),
+    description: firstString(item.description, item.summary, item.desc),
+  }
+}
+
+function extractExternalList(res) {
+  if (!res || typeof res !== 'object') return []
+  const keys = ['items', 'entries', 'ledger', 'skills', 'results', 'matches', 'repositories']
+  for (const key of keys) {
+    if (Array.isArray(res[key])) return res[key]
+  }
+  for (const nestedKey of ['data', 'ledger', 'result']) {
+    const nested = res[nestedKey]
+    if (nested && typeof nested === 'object') {
+      for (const key of keys) {
+        if (Array.isArray(nested[key])) return nested[key]
+      }
+    }
+  }
+  return []
+}
+
+function describeExternalPreview(res) {
+  if (!res || typeof res !== 'object') return ''
+  const nested = (res.preview && typeof res.preview === 'object') ? res.preview : res
+  const lines = []
+  const add = (label, value) => {
+    if (typeof value === 'string' && value.trim() !== '') {
+      lines.push(label + '：' + value.trim().slice(0, 1200))
+    }
+  }
+  const candidate = normalizeExternalCandidate({ ...res, ...nested })
+  if (candidate.name) add('技能', candidate.name)
+  if (candidate.repo) add('仓库', candidate.repo)
+  if (candidate.path) add('路径', candidate.path)
+  if (candidate.description) add('说明', candidate.description)
+  add('SKILL.md', nested.skillMd ?? nested.skill_md ?? nested.content ?? nested.body ?? res.skillMd)
+  const files = Array.isArray(nested.files) ? nested.files : (Array.isArray(res.files) ? res.files : null)
+  if (files) {
+    const paths = files.map((file) => (
+      typeof file === 'string' ? file : (file?.path ?? file?.name ?? '')
+    )).filter(Boolean)
+    if (paths.length > 0) add('文件', paths.slice(0, 30).join(', '))
+  }
+  if (lines.length === 0) {
+    try {
+      lines.push(JSON.stringify(nested).slice(0, 1200))
+    } catch {
+      lines.push('已获取只读预览')
+    }
+  }
+  return '只读预览（尚未安装）\n' + lines.join('\n')
 }
 
 /**
@@ -1681,6 +1826,11 @@ export function syncSkillsManagerSectionDom(sectionEl, {
   onBorrowSelected,
   onRevokeBorrowSelected,
   onAddSelectionToBundle,
+  onToggleExternalTab,
+  onExternalSearch,
+  onExternalDrill,
+  onExternalInstall,
+  onExternalLedgerRefresh,
 } = {}) {
   if (!sectionEl || !policy || policy.ok !== true) {
     cleanupSkillsManagerDom(sectionEl)
@@ -2052,6 +2202,8 @@ export function syncSkillsManagerSectionDom(sectionEl, {
     drawerState.scanning === true ? '1' : '0',
     drawerState.distilling === true ? '1' : '0',
     String(drawerState.pageOffset ?? 0),
+    String(drawerState.sortBy ?? 'score'),
+    drawerState.libsExpanded === true ? '1' : '0',
     libs.map((lib) => lib.name + ':' + lib.count).join(','),
   ].join('|')
 
@@ -2087,9 +2239,40 @@ export function syncSkillsManagerSectionDom(sectionEl, {
   // When the server returned `matchedIds`, the current page is already filtered
   // authoritatively on the server; skip redundant client filtering that could
   // hide matches on fields omitted from slim entries.
-  const filteredCatalog = (hasActiveFilter && !catalogMatchedIds)
+  const clientFilterNeeded = hasActiveFilter && (!catalogMatchedIds || tierFilter === 'verified')
+  const filteredCatalogRaw = clientFilterNeeded
     ? catalogSkills.filter((entry) => matchesCatalogFilters(entry, filterState, catalogClusters))
     : catalogSkills
+  const sortBy = String(drawerState.sortBy ?? 'score')
+  const tierRank = (entry) => {
+    const idx = ['S', 'A', 'B', 'C'].indexOf(String(entry?.rating?.tier ?? '').toUpperCase())
+    return idx === -1 ? 99 : idx
+  }
+  const numOrNull = (v) => (Number.isFinite(v) ? Number(v) : null)
+  const filteredCatalog = sortBy === 'name' || sortBy === 'tokens' || sortBy === 'tier' || sortBy === 'score'
+    ? [...filteredCatalogRaw].sort((a, b) => {
+        if (sortBy === 'name') return String(a?.name ?? '').localeCompare(String(b?.name ?? ''))
+        if (sortBy === 'tokens') {
+          const av = numOrNull(a?.tokenCost)
+          const bv = numOrNull(b?.tokenCost)
+          if (av === null && bv === null) return 0
+          if (av === null) return 1
+          if (bv === null) return -1
+          return av - bv
+        }
+        if (sortBy === 'tier') {
+          const diff = tierRank(a) - tierRank(b)
+          if (diff !== 0) return diff
+          return (numOrNull(b?.rating?.score) ?? -1) - (numOrNull(a?.rating?.score) ?? -1)
+        }
+        const av = numOrNull(a?.rating?.score)
+        const bv = numOrNull(b?.rating?.score)
+        if (av === null && bv === null) return 0
+        if (av === null) return 1
+        if (bv === null) return -1
+        return bv - av
+      })
+    : filteredCatalogRaw
 
   const captureSlotFocus = (slot) => {
     const active = doc?.activeElement
@@ -2149,9 +2332,30 @@ export function syncSkillsManagerSectionDom(sectionEl, {
     const area = doc.createElement('div')
     area.className = 'dssm-catalog-lib-area'
     area.setAttribute('data-dssm-catalog-lib-area', '1')
-    area.appendChild(makeTextEl(doc, 'div', 'dssm-catalog-lib-title', '跨项目库（只读托管 · 0 上下文 Token · 不写入 roots.json）：'))
+    // Collapsible chip strip; auto-expands while a library filter is active so
+    // the selected chip (synced via syncLibraryFilterState) stays visible.
+    const libsExpanded = drawerState.libsExpanded === true || projectFilter !== ''
+    const libHeader = doc.createElement('div')
+    libHeader.className = 'dssm-catalog-lib-header'
+    const libToggle = doc.createElement('button')
+    libToggle.type = 'button'
+    libToggle.className = 'dssm-catalog-lib-toggle dssm-scope-btn' + (libsExpanded ? ' active' : '')
+    libToggle.setAttribute('data-dssm-lib-toggle', '1')
+    libToggle.setAttribute('aria-expanded', libsExpanded ? 'true' : 'false')
+    libToggle.setAttribute('data-dssm-lib-expanded', libsExpanded ? '1' : '0')
+    libToggle.title = '展开 / 收起跨项目库筛选（只读托管 · 0 上下文 Token · 不写入 roots.json）'
+    libToggle.textContent = (libsExpanded ? '▾ ' : '▸ ') + '跨项目库（' + libs.length + ' 库' + (projectFilter !== '' ? ' · 当前 ' + projectFilter : '') + '）'
+    libToggle.addEventListener?.('click', () => {
+      const liveExpanded = String(libToggle.getAttribute?.('aria-expanded') ?? '') === 'true'
+      onFilterChange?.({ libsExpanded: !liveExpanded })
+    })
+    libHeader.appendChild(libToggle)
+    area.appendChild(libHeader)
     const libList = doc.createElement('div')
     libList.className = 'dssm-scope-lib-list'
+    libList.setAttribute('data-dssm-lib-list', '1')
+    libList.setAttribute('data-dssm-lib-collapsed', libsExpanded ? '0' : '1')
+    if (!libsExpanded && libList.style) libList.style.display = 'none'
     if (libs.length === 0) {
       const emptyLib = doc.createElement('span')
       emptyLib.style && (emptyLib.style.opacity = '0.7')
@@ -2311,7 +2515,34 @@ export function syncSkillsManagerSectionDom(sectionEl, {
       return el
     }
     statsBar.appendChild(mkStat('total', '总技能 ' + facetTotal, '评级目录中的技能总数'))
-    statsBar.appendChild(mkStat('verified', '已实测 ' + Math.max(0, verifiedCount), '已通过实测验证的技能数（未实测不计入）'))
+    const unverifiedCount = (facetTiers && Number.isFinite(facetTiers.unverified))
+      ? Math.max(0, facetTiers.unverified)
+      : catalogSkills.filter((s) => s?.rating?.usageStatus === 'unverified').length
+    const mkVerifiedChip = (key, value, text, title) => {
+      const active = tierFilter === value
+      const chip = doc.createElement('button')
+      chip.type = 'button'
+      chip.className = 'dssm-catalog-stat dssm-catalog-verified-chip' + (active ? ' active' : '')
+      chip.setAttribute('data-dssm-catalog-stat', key)
+      chip.setAttribute('data-dssm-catalog-verified-chip', value)
+      chip.setAttribute('aria-pressed', active ? 'true' : 'false')
+      chip.title = title
+      chip.textContent = text
+      chip.addEventListener?.('click', () => onFilterChange?.({ tierFilter: active ? '' : value }))
+      return chip
+    }
+    statsBar.appendChild(mkVerifiedChip(
+      'verified',
+      'verified',
+      '已实测 ' + Math.max(0, verifiedCount),
+      '只看已通过实测验证的技能（再次点击取消）',
+    ))
+    statsBar.appendChild(mkVerifiedChip(
+      'unverified',
+      'unverified',
+      '未实测 ' + unverifiedCount,
+      '只看未实测的技能（再次点击取消）',
+    ))
     for (const tier of ['S', 'A', 'B', 'C']) {
       const active = tierFilter === tier
       const chip = doc.createElement('button')
@@ -2343,7 +2574,8 @@ export function syncSkillsManagerSectionDom(sectionEl, {
       ['A', 'A 级'],
       ['B', 'B 级'],
       ['C', 'C 级'],
-      ['unverified', '待使用验证'],
+      ['verified', '已实测'],
+      ['unverified', '未实测'],
     ]
     for (const [val, text] of tierOptions) {
       const opt = doc.createElement('option')
@@ -2356,6 +2588,28 @@ export function syncSkillsManagerSectionDom(sectionEl, {
       onFilterChange?.({ tierFilter: tierSelect.value })
     })
     toolbar.appendChild(tierSelect)
+
+    const sortSelect = doc.createElement('select')
+    sortSelect.className = 'dssm-catalog-select'
+    sortSelect.setAttribute('data-dssm-catalog-sort', '1')
+    sortSelect.setAttribute('aria-label', '排序方式')
+    const sortOptions = [
+      ['score', '按评分'],
+      ['tier', '按等级'],
+      ['name', '按名称'],
+      ['tokens', '按 Token 数'],
+    ]
+    for (const [val, text] of sortOptions) {
+      const opt = doc.createElement('option')
+      opt.value = val
+      opt.textContent = text
+      sortSelect.appendChild(opt)
+    }
+    sortSelect.value = String(drawerState.sortBy ?? 'score')
+    sortSelect.addEventListener?.('change', () => {
+      onFilterChange?.({ sortBy: sortSelect.value })
+    })
+    toolbar.appendChild(sortSelect)
 
     const catSelect = doc.createElement('select')
     catSelect.className = 'dssm-catalog-select'
@@ -2385,11 +2639,24 @@ export function syncSkillsManagerSectionDom(sectionEl, {
     queryInput.setAttribute('aria-label', '搜索技能名称、摘要或仓库')
     queryInput.placeholder = '搜索技能/描述/仓库…'
     queryInput.value = queryFilter
+    // Debounced live filtering: typing narrows the list without waiting for
+    // blur/Enter, while one short quiet period collapses keystrokes into a
+    // single filter update.
+    let queryDebounceTimer = 0
+    const scheduleQueryFilter = () => {
+      clearTimeout(queryDebounceTimer)
+      queryDebounceTimer = setTimeout(() => {
+        onFilterChange?.({ queryFilter: queryInput.value })
+      }, 180)
+    }
+    queryInput.addEventListener?.('input', scheduleQueryFilter)
     queryInput.addEventListener?.('change', () => {
+      clearTimeout(queryDebounceTimer)
       onFilterChange?.({ queryFilter: queryInput.value })
     })
     queryInput.addEventListener?.('keydown', (ev) => {
       if (ev?.key === 'Enter') {
+        clearTimeout(queryDebounceTimer)
         onFilterChange?.({ queryFilter: queryInput.value })
       }
     })
@@ -2452,7 +2719,18 @@ export function syncSkillsManagerSectionDom(sectionEl, {
     distillBtn.disabled = drawerState.distilling === true
     distillBtn.title = '调用 deepseek-v4.1-flash 批量翻译中文速览（无 Key 时回退有界翻译，与扫描评级互不阻塞）'
     distillBtn.textContent = drawerState.distilling === true ? '中文翻译中…' : '中文翻译'
-    distillBtn.addEventListener?.('click', () => onDistillCatalog?.())
+    distillBtn.addEventListener?.('click', () => {
+      // Translate only the slice matching the current drawer filters instead of
+      // blindly translating the whole catalog.
+      const activeFilters = {}
+      if (categoryFilter !== '') activeFilters.category = categoryFilter
+      if (tierFilter === 'unverified') activeFilters.unverified = true
+      else if (tierFilter === 'verified') activeFilters.verified = true
+      else if (tierFilter !== '') activeFilters.tier = tierFilter
+      if (projectFilter !== '') activeFilters.project = projectFilter
+      if (queryFilter !== '') activeFilters.q = queryFilter
+      onDistillCatalog?.(activeFilters)
+    })
     toolbar.appendChild(distillBtn)
 
     slot.appendChild(toolbar)
@@ -2657,7 +2935,7 @@ export function syncSkillsManagerSectionDom(sectionEl, {
       listPane.setAttribute('data-dssm-catalog-list-pane', '1')
     }
 
-    if (selectedIds.length > 0) {
+    {
       const bulk = doc.createElement('div')
       bulk.className = 'dssm-catalog-bulk-bar'
       bulk.setAttribute('data-dssm-catalog-bulk-bar', '1')
@@ -2677,6 +2955,7 @@ export function syncSkillsManagerSectionDom(sectionEl, {
 
       const visibleIds = filteredCatalog.map((entry) => String(entry.stableSkillId ?? '')).filter(Boolean)
       bulk.appendChild(mkBulkBtn('data-dssm-catalog-select-all', null, '全选本页', '勾选当前页全部技能卡片', () => onSelectAllVisible?.(visibleIds)))
+      if (selectedIds.length > 0) {
       bulk.appendChild(mkBulkBtn('data-dssm-catalog-select-clear', null, '取消', '清空多选', () => onClearSelection?.()))
       bulk.appendChild(mkBulkBtn(
         'data-dssm-catalog-translate-selected',
@@ -2742,6 +3021,7 @@ export function syncSkillsManagerSectionDom(sectionEl, {
         () => onAddSelectionToBundle?.(selectedIds, selectedSkills, String(drawerState.bundleTargetId ?? '')),
         'dssm-scope-btn primary',
       ))
+      }
       listPane.appendChild(bulk)
     }
 
@@ -2816,6 +3096,244 @@ export function syncSkillsManagerSectionDom(sectionEl, {
         ? 'var(--dsw-alias-state-error-primary,#ef7272)'
         : 'var(--dsw-alias-brand-primary,#4cc9f0)'
     }
+  }
+
+  const syncExternalPanel = (hostBody) => {
+    if (!hostBody) return
+    let host = hostBody.querySelector?.('[data-dssm-external-panel]') ?? null
+    if (!host) {
+      host = doc.createElement('div')
+      host.className = 'dssm-external-panel'
+      host.setAttribute('data-dssm-external-panel', '1')
+      hostBody.appendChild(host)
+    }
+    const open = drawerState.externalTabOpen === true
+    const sig = JSON.stringify({
+      open,
+      results: drawerState.externalResults,
+      status: drawerState.externalStatus,
+      error: drawerState.externalError,
+      unavailable: drawerState.externalUnavailable === true,
+      loading: drawerState.externalLoading === true,
+      drillLoadingKey: drawerState.externalDrillLoadingKey,
+      drillPreview: drawerState.externalDrillPreview,
+      drillError: drawerState.externalDrillError,
+      installing: drawerState.externalInstalling === true,
+      installError: drawerState.externalInstallError,
+      ledger: drawerState.externalLedger,
+      ledgerLoaded: drawerState.externalLedgerLoaded === true,
+      ledgerLoading: drawerState.externalLedgerLoading === true,
+      ledgerError: drawerState.externalLedgerError,
+      ledgerUnavailable: drawerState.externalLedgerUnavailable === true,
+    })
+    if (host.getAttribute('data-dssm-external-sig') === sig && host.firstChild) return
+    while (host.firstChild) host.removeChild(host.firstChild)
+    host.setAttribute('data-dssm-external-sig', sig)
+
+    const toggleBtn = doc.createElement('button')
+    toggleBtn.type = 'button'
+    toggleBtn.className = 'dssm-scope-btn' + (open ? ' active' : '')
+    toggleBtn.setAttribute('data-dssm-external-tab', '1')
+    toggleBtn.setAttribute('aria-expanded', open ? 'true' : 'false')
+    toggleBtn.textContent = (open ? '▾ ' : '▸ ') + '外部搜索 / 账本'
+    toggleBtn.addEventListener?.('click', () => onToggleExternalTab?.())
+    host.appendChild(toggleBtn)
+    if (!open) return
+
+    const card = doc.createElement('div')
+    card.className = 'dssm-scope-bundle-card'
+    card.setAttribute('data-dssm-external-body', '1')
+    card.style && (card.style.display = 'flex', card.style.flexDirection = 'column', card.style.gap = '6px')
+    host.appendChild(card)
+
+    const searchRow = doc.createElement('div')
+    searchRow.style && (searchRow.style.display = 'flex', searchRow.style.gap = '6px', searchRow.style.alignItems = 'center')
+    const searchInput = doc.createElement('input')
+    searchInput.className = 'dssm-scope-input'
+    searchInput.placeholder = '搜索 GitHub 技能（关键词 / owner/repo）'
+    searchInput.value = String(drawerState.externalQuery ?? '')
+    searchInput.setAttribute('data-dssm-external-search-input', '1')
+    searchInput.addEventListener?.('input', () => {
+      drawerState.externalQuery = String(searchInput.value ?? '')
+    })
+    searchInput.addEventListener?.('keydown', (ev) => {
+      if (ev?.key === 'Enter') onExternalSearch?.(String(searchInput.value ?? ''))
+    })
+    const searchBtn = doc.createElement('button')
+    searchBtn.type = 'button'
+    searchBtn.className = 'dssm-scope-btn primary'
+    searchBtn.textContent = drawerState.externalLoading === true ? '搜索中…' : '搜索 GitHub'
+    searchBtn.disabled = drawerState.externalLoading === true
+    searchBtn.setAttribute('data-dssm-external-search', '1')
+    searchBtn.setAttribute('data-dssm-external-search-btn', '1')
+    searchBtn.addEventListener?.('click', () => onExternalSearch?.(String(searchInput.value ?? '')))
+    searchRow.appendChild(searchInput)
+    searchRow.appendChild(searchBtn)
+    card.appendChild(searchRow)
+
+    if (drawerState.externalError) {
+      const errEl = makeTextEl(doc, 'div', '', String(drawerState.externalError))
+      errEl.setAttribute('data-dssm-external-error', '1')
+      if (errEl.style) errEl.style.color = 'var(--dsw-alias-state-error-primary,#ef7272)'
+      card.appendChild(errEl)
+    }
+    if (drawerState.externalLoading === true || drawerState.externalStatus) {
+      const statusEl = makeTextEl(doc, 'div', '', drawerState.externalLoading === true
+        ? '正在搜索 GitHub 技能…'
+        : String(drawerState.externalStatus ?? ''))
+      statusEl.setAttribute('data-dssm-external-status', '1')
+      card.appendChild(statusEl)
+    }
+
+    const results = Array.isArray(drawerState.externalResults) ? drawerState.externalResults : []
+    if (results.length > 0) {
+      const list = doc.createElement('div')
+      list.setAttribute('data-dssm-external-results', '1')
+      for (const raw of results) {
+        const candidate = normalizeExternalCandidate(raw)
+        const row = doc.createElement('div')
+        row.className = 'dssm-external-result'
+        row.setAttribute('data-dssm-external-result', '1')
+        row.setAttribute('data-external-repo', candidate.repo)
+        row.setAttribute('data-external-path', candidate.path)
+        if (row.style) row.style.display = 'flex', row.style.flexWrap = 'wrap', row.style.gap = '6px', row.style.alignItems = 'center'
+        const label = [candidate.name || '(未命名技能)', candidate.repo, candidate.path].filter(Boolean).join(' · ')
+        row.appendChild(makeTextEl(doc, 'span', '', label))
+        if (candidate.description) row.appendChild(makeTextEl(doc, 'span', '', '— ' + candidate.description))
+        const previewBtn = doc.createElement('button')
+        previewBtn.type = 'button'
+        previewBtn.className = 'dssm-scope-btn'
+        previewBtn.textContent = drawerState.externalDrillLoadingKey === (candidate.repo + '|' + candidate.path)
+          ? '读取中…'
+          : '只读预览'
+        previewBtn.setAttribute('data-dssm-external-preview', '1')
+        previewBtn.setAttribute('data-external-repo', candidate.repo)
+        previewBtn.setAttribute('data-external-path', candidate.path)
+        previewBtn.addEventListener?.('click', () => onExternalDrill?.({
+          repo: candidate.repo,
+          path: candidate.path,
+          q: String(drawerState.externalQuery ?? ''),
+        }))
+        row.appendChild(previewBtn)
+        list.appendChild(row)
+      }
+      card.appendChild(list)
+    }
+
+    if (drawerState.externalDrillLoadingKey) {
+      card.appendChild(makeTextEl(doc, 'div', '', '正在获取只读预览…'))
+    } else if (drawerState.externalDrillPreview) {
+      const previewEl = doc.createElement('pre')
+      previewEl.className = 'dssm-external-preview'
+      previewEl.setAttribute('data-dssm-external-preview-box', '1')
+      previewEl.textContent = String(drawerState.externalDrillPreview)
+      if (previewEl.style) previewEl.style.whiteSpace = 'pre-wrap', previewEl.style.maxHeight = '180px', previewEl.style.overflow = 'auto'
+      card.appendChild(previewEl)
+    }
+    if (drawerState.externalDrillError) {
+      const drillErrEl = makeTextEl(doc, 'div', '', String(drawerState.externalDrillError))
+      drillErrEl.setAttribute('data-dssm-external-drill-error', '1')
+      if (drillErrEl.style) drillErrEl.style.color = 'var(--dsw-alias-state-error-primary,#ef7272)'
+      card.appendChild(drillErrEl)
+    }
+
+    const installBox = doc.createElement('div')
+    installBox.className = 'dssm-external-install'
+    installBox.setAttribute('data-dssm-external-install', '1')
+    installBox.style && (installBox.style.display = 'flex', installBox.style.flexWrap = 'wrap', installBox.style.gap = '6px', installBox.style.alignItems = 'center')
+    const makeInstallInput = (attr, value, placeholder) => {
+      const input = doc.createElement('input')
+      input.className = 'dssm-scope-input'
+      input.placeholder = placeholder
+      input.value = String(value ?? '')
+      input.setAttribute(attr, '1')
+      return input
+    }
+    const repoInput = makeInstallInput('data-dssm-external-install-repo', drawerState.externalInstallRepo, '仓库 owner/repo')
+    const pathInput = makeInstallInput('data-dssm-external-install-path', drawerState.externalInstallPath, '技能路径 skills/foo')
+    const pinInput = makeInstallInput('data-dssm-external-install-pin', drawerState.externalInstallPin, '不可变 commit SHA（7–40 位十六进制）')
+    const targetInput = makeInstallInput('data-dssm-external-install-target', drawerState.externalInstallTargetDir, 'targetDir（如 managed/skill）')
+    repoInput.addEventListener?.('input', () => { drawerState.externalInstallRepo = String(repoInput.value ?? '') })
+    pathInput.addEventListener?.('input', () => { drawerState.externalInstallPath = String(pathInput.value ?? '') })
+    pinInput.addEventListener?.('input', () => { drawerState.externalInstallPin = String(pinInput.value ?? '') })
+    targetInput.addEventListener?.('input', () => { drawerState.externalInstallTargetDir = String(targetInput.value ?? '') })
+    const installBtn = doc.createElement('button')
+    installBtn.type = 'button'
+    installBtn.className = 'dssm-scope-btn primary'
+    installBtn.textContent = drawerState.externalInstalling === true ? '安装中…' : '按 SHA 安装'
+    installBtn.disabled = drawerState.externalInstalling === true
+    installBtn.setAttribute('data-dssm-external-install-btn', '1')
+    installBtn.addEventListener?.('click', () => onExternalInstall?.({
+      repo: String(repoInput.value ?? ''),
+      path: String(pathInput.value ?? ''),
+      pin: String(pinInput.value ?? ''),
+      targetDir: String(targetInput.value ?? ''),
+    }))
+    installBox.appendChild(repoInput)
+    installBox.appendChild(pathInput)
+    installBox.appendChild(pinInput)
+    installBox.appendChild(targetInput)
+    installBox.appendChild(installBtn)
+    card.appendChild(installBox)
+    card.appendChild(makeTextEl(doc, 'div', '', '安装需显式确认（confirm: true）并锁定不可变 commit SHA（不会跟随分支移动）。'))
+    if (drawerState.externalInstallError) {
+      const installErrEl = makeTextEl(doc, 'div', '', String(drawerState.externalInstallError))
+      installErrEl.setAttribute('data-dssm-external-install-error', '1')
+      if (installErrEl.style) installErrEl.style.color = 'var(--dsw-alias-state-error-primary,#ef7272)'
+      card.appendChild(installErrEl)
+    }
+
+    const ledgerHead = doc.createElement('div')
+    ledgerHead.style && (ledgerHead.style.display = 'flex', ledgerHead.style.justifyContent = 'space-between', ledgerHead.style.alignItems = 'center')
+    ledgerHead.appendChild(makeTextEl(doc, 'span', '', '外部安装账本'))
+    const ledgerRefreshBtn = doc.createElement('button')
+    ledgerRefreshBtn.type = 'button'
+    ledgerRefreshBtn.className = 'dssm-scope-btn'
+    ledgerRefreshBtn.textContent = drawerState.externalLedgerLoading === true ? '刷新中…' : '刷新账本'
+    ledgerRefreshBtn.disabled = drawerState.externalLedgerLoading === true
+    ledgerRefreshBtn.setAttribute('data-dssm-external-ledger-refresh', '1')
+    ledgerRefreshBtn.addEventListener?.('click', () => onExternalLedgerRefresh?.())
+    ledgerHead.appendChild(ledgerRefreshBtn)
+    card.appendChild(ledgerHead)
+    if (drawerState.externalLedgerError) {
+      const ledgerErrEl = makeTextEl(doc, 'div', '', String(drawerState.externalLedgerError))
+      ledgerErrEl.setAttribute('data-dssm-external-ledger-error', '1')
+      if (ledgerErrEl.style) ledgerErrEl.style.color = 'var(--dsw-alias-state-error-primary,#ef7272)'
+      card.appendChild(ledgerErrEl)
+    }
+    const ledgerList = doc.createElement('div')
+    ledgerList.setAttribute('data-dssm-external-ledger', '1')
+    const ledger = Array.isArray(drawerState.externalLedger) ? drawerState.externalLedger : []
+    if (drawerState.externalLedgerLoading === true) {
+      ledgerList.appendChild(makeTextEl(doc, 'div', '', '正在加载外部账本…'))
+    } else if (ledger.length > 0) {
+      for (const raw of ledger) {
+        const item = raw && typeof raw === 'object' ? raw : {}
+        const repo = String(item.repo ?? item.repoFullName ?? item.full_name ?? item.ownerRepo ?? '')
+        const path = String(item.path ?? item.skillPath ?? item.skill_path ?? '')
+        const name = String(item.skillName ?? item.skill_name ?? item.name ?? '')
+        const uses = item.uses ?? item.useCount ?? item.usage?.uses ?? 0
+        const promoteSuggested = item.promoteSuggested === true || item.promoteSuggested === 'true' || item.promoteSuggested === 1
+        const itemEl = doc.createElement('div')
+        itemEl.setAttribute('data-dssm-external-ledger-item', '1')
+        itemEl.setAttribute('data-external-uses', String(uses))
+        itemEl.setAttribute('data-promote-suggested', promoteSuggested ? 'true' : 'false')
+        itemEl.appendChild(makeTextEl(doc, 'span', '', [name, repo, path].filter(Boolean).join(' · ') + ' · uses ' + uses))
+        if (promoteSuggested) {
+          const badge = makeTextEl(doc, 'span', '', '建议转本地')
+          badge.className = 'dssm-external-promote-badge'
+          badge.setAttribute('data-dssm-external-promote-suggested', '1')
+          itemEl.appendChild(badge)
+        }
+        ledgerList.appendChild(itemEl)
+      }
+    } else if (drawerState.externalLedgerLoaded === true && drawerState.externalLedgerUnavailable !== true) {
+      ledgerList.appendChild(makeTextEl(doc, 'div', '', '暂无外部安装账本记录'))
+    }
+    if (drawerState.externalLedgerUnavailable === true) {
+      ledgerList.appendChild(makeTextEl(doc, 'div', '', '外部账本当前不可用（404），其余功能不受影响'))
+    }
+    card.appendChild(ledgerList)
   }
 
   const appendBundleSection = (hostBody) => {
@@ -2919,6 +3437,7 @@ export function syncSkillsManagerSectionDom(sectionEl, {
     catalogSlot.setAttribute(BRIDGE_ATTR, 'drawer-catalog-slot')
     populateCatalogSlot(catalogSlot)
     nextBody.appendChild(catalogSlot)
+    syncExternalPanel(nextBody)
 
     // The 26+ cross-project library chips moved to the TOP of the catalog slot:
     // the drawer footer keeps only the @工作流包 editor so it never sinks below
@@ -2963,12 +3482,14 @@ export function syncSkillsManagerSectionDom(sectionEl, {
       if (body?.style) body.style.display = ''
       refreshCatalogSlot(body)
       syncLibraryFilterState(body)
+      syncExternalPanel(body)
       syncDrawerStatus(body)
     }
   } else {
     if (body?.style) body.style.display = ''
     refreshCatalogSlot(body)
     syncLibraryFilterState(body)
+    syncExternalPanel(body)
     syncDrawerStatus(body)
   }
 
@@ -3042,6 +3563,7 @@ export function installSkillsManagerBridge({
     selectedSkillId: '',
     inspectTab: 'overview',
     tierFilter: '',
+    verifiedFilter: '',
     categoryFilter: '',
     queryFilter: '',
     projectFilter: '',
@@ -3061,6 +3583,13 @@ export function installSkillsManagerBridge({
     // Batch cursor for 「中文翻译」: each click translates the next slice and
     // advances this until the server reports nothing left.
     distillCursor: 0,
+    // Which filter set the current distillCursor belongs to; changing filters
+    // restarts translation from the first matching item.
+    lastDistillFilterKey: '',
+    // Client-side sort order for the cards list: score | tier | name | tokens.
+    sortBy: 'score',
+    // Whether the top cross-project library chip strip is expanded.
+    libsExpanded: false,
     // Multi-select in the LEFT list (stable ids, never DOM refs) driving the
     // batch 翻译 / 借用 / 加入 @工作流包 bar.
     selectedSkillIds: [],
@@ -3069,6 +3598,28 @@ export function installSkillsManagerBridge({
     borrowing: false,
     // stableSkillId -> 'turn' | 'session' (which scope the Manager granted).
     borrowState: Object.create(null),
+    // 「外部搜索 / 账本」drawer tab (GitHub funnel + external install ledger).
+    externalTabOpen: false,
+    externalQuery: '',
+    externalResults: [],
+    externalStatus: '',
+    externalError: '',
+    externalUnavailable: false,
+    externalLoading: false,
+    externalDrillLoadingKey: '',
+    externalDrillPreview: '',
+    externalDrillError: '',
+    externalInstallRepo: '',
+    externalInstallPath: '',
+    externalInstallPin: '',
+    externalInstallTargetDir: '',
+    externalInstalling: false,
+    externalInstallError: '',
+    externalLedger: [],
+    externalLedgerLoaded: false,
+    externalLedgerLoading: false,
+    externalLedgerError: '',
+    externalLedgerUnavailable: false,
   }
 
   const findSection = () => root.querySelector?.('.dssm-section') ?? doc.querySelector?.('.dssm-section') ?? null
@@ -3159,6 +3710,8 @@ export function installSkillsManagerBridge({
     String(drawerState.pageLimit || 60),
     String(drawerState.projectFilter || ''),
     String(drawerState.tierFilter || ''),
+    String(drawerState.verifiedFilter || ''),
+    String(drawerState.sortBy || 'score'),
     String(drawerState.categoryFilter || ''),
     String(drawerState.queryFilter || ''),
     drawerState.clusterAuditOpen === true ? '1' : '0',
@@ -3183,7 +3736,14 @@ export function installSkillsManagerBridge({
     if (!Array.isArray(catalog.skills) || catalog.skills.length === 0) return
     const rawVersion = catalog.ratingSchemaVersion
     if (rawVersion === undefined || rawVersion === null) return
-    if (Number(rawVersion) !== 1) return
+    const versionNum = Number(rawVersion)
+    if (!Number.isFinite(versionNum)) return
+    const missingDomainTrack = catalog.skills.some((s) => (
+      s && typeof s === 'object'
+      && s.rating && typeof s.rating === 'object'
+      && String(s.rating.domainTrack ?? '').trim() === ''
+    ))
+    if (!(versionNum < 2 || missingDomainTrack)) return
     autoSchemaRescanned = true
     void (async () => {
       try {
@@ -3236,10 +3796,12 @@ export function installSkillsManagerBridge({
           }
           const catalogFilters = { slim: true, limit: drawerState.pageLimit || 60, offset: drawerState.pageOffset || 0 }
           if (drawerState.projectFilter) catalogFilters.project = drawerState.projectFilter
-          if (drawerState.tierFilter) {
-            if (drawerState.tierFilter === 'unverified') catalogFilters.unverified = true
-            else catalogFilters.tier = drawerState.tierFilter
-          }
+          if (drawerState.tierFilter === 'verified' || drawerState.verifiedFilter === 'verified') catalogFilters.verified = true
+          else if (drawerState.tierFilter === 'unverified') catalogFilters.unverified = true
+          else if (drawerState.tierFilter) catalogFilters.tier = drawerState.tierFilter
+          catalogFilters.sort = ['score', 'tier', 'name', 'tokens'].includes(drawerState.sortBy)
+            ? drawerState.sortBy
+            : 'score'
           if (drawerState.categoryFilter) catalogFilters.category = drawerState.categoryFilter
           if (drawerState.queryFilter) catalogFilters.q = drawerState.queryFilter
           // 重复簇体检 is a server-side scope: the drawer must ask the catalog
@@ -3342,6 +3904,184 @@ export function installSkillsManagerBridge({
       drawerState.statusKind = 'info'
       drawerState.statusText = `/${skill.name} 策略已更新`
       onPolicyChanged?.()
+      await refreshAndRender({ forceProbe: true })
+    }
+
+    const handleToggleExternalTab = () => {
+      drawerState.externalTabOpen = drawerState.externalTabOpen !== true
+      void refreshAndRender()
+      if (drawerState.externalTabOpen && !drawerState.externalLedgerLoaded && !drawerState.externalLedgerLoading) {
+        void handleExternalLedgerRefresh()
+      }
+    }
+
+    const handleExternalSearch = async (draftQuery) => {
+      const q = String(draftQuery ?? '').trim()
+      drawerState.externalQuery = q
+      if (q === '') {
+        drawerState.externalError = '请输入 GitHub 技能关键词'
+        drawerState.externalStatus = ''
+        void refreshAndRender()
+        return
+      }
+      drawerState.externalLoading = true
+      drawerState.externalError = ''
+      drawerState.externalStatus = '正在搜索 GitHub 技能…'
+      void refreshAndRender()
+      let res = null
+      try {
+        res = await searchGitHubSkillsRequest(q)
+      } catch {
+        res = { ok: false, error: 'GitHub 搜索失败' }
+      }
+      if (disposed) return
+      drawerState.externalLoading = false
+      if (!res || res.ok !== true) {
+        drawerState.externalResults = []
+        drawerState.externalUnavailable = res?.unavailable === true
+        drawerState.externalError = res?.unavailable
+          ? 'GitHub 外部搜索当前不可用（404）'
+          : (res?.error || 'GitHub 搜索失败')
+        drawerState.externalStatus = ''
+        void refreshAndRender()
+        return
+      }
+      drawerState.externalUnavailable = false
+      drawerState.externalResults = extractExternalList(res)
+      drawerState.externalStatus = `已找到 ${drawerState.externalResults.length} 项 GitHub 技能`
+      void refreshAndRender()
+    }
+
+    const handleExternalDrill = async (request) => {
+      const repo = String(request?.repo ?? '').trim()
+      const path = String(request?.path ?? '').trim()
+      const q = String(request?.q ?? drawerState.externalQuery ?? '').trim()
+      if (repo === '') {
+        drawerState.externalDrillError = '请先选择要预览的 GitHub 技能'
+        void refreshAndRender()
+        return
+      }
+      const drillKey = repo + '|' + path
+      drawerState.externalDrillLoadingKey = drillKey
+      drawerState.externalDrillPreview = ''
+      drawerState.externalDrillError = ''
+      void refreshAndRender()
+      let res = null
+      try {
+        res = await drillGitHubSkillRequest({ repo, path, q })
+      } catch {
+        res = { ok: false, error: '读取 GitHub 只读预览失败' }
+      }
+      if (disposed) return
+      drawerState.externalDrillLoadingKey = ''
+      if (!res || res.ok !== true) {
+        drawerState.externalDrillError = res?.unavailable
+          ? 'GitHub 只读预览当前不可用（404）'
+          : (res?.error || '读取 GitHub 只读预览失败')
+        void refreshAndRender()
+        return
+      }
+      drawerState.externalDrillPreview = describeExternalPreview({ ...res, repo, path })
+      drawerState.externalInstallRepo = repo
+      drawerState.externalInstallPath = path
+      drawerState.externalStatus = '只读预览已加载（尚未安装；请核对不可变 commit SHA）'
+      void refreshAndRender()
+    }
+
+    const handleExternalLedgerRefresh = async () => {
+      if (drawerState.externalLedgerLoading === true) return
+      drawerState.externalLedgerLoading = true
+      drawerState.externalLedgerError = ''
+      void refreshAndRender()
+      let res = null
+      try {
+        res = await fetchExternalLedgerRequest()
+      } catch {
+        res = { ok: false, error: '加载外部账本失败' }
+      }
+      if (disposed) return
+      drawerState.externalLedgerLoading = false
+      drawerState.externalLedgerLoaded = true
+      if (!res || res.ok !== true) {
+        drawerState.externalLedger = []
+        drawerState.externalLedgerUnavailable = res?.unavailable === true
+        drawerState.externalLedgerError = res?.unavailable
+          ? '外部账本当前不可用（404）'
+          : (res?.error || '加载外部账本失败')
+        void refreshAndRender()
+        return
+      }
+      drawerState.externalLedgerUnavailable = false
+      drawerState.externalLedger = extractExternalList(res)
+      void refreshAndRender()
+    }
+
+    const handleExternalInstall = async (draft) => {
+      const repo = String(draft?.repo ?? '').trim()
+      const path = String(draft?.path ?? '').trim()
+      const pin = String(draft?.pin ?? '').trim()
+      const targetDir = String(draft?.targetDir ?? '').trim()
+      drawerState.externalInstallRepo = repo
+      drawerState.externalInstallPath = path
+      drawerState.externalInstallPin = pin
+      drawerState.externalInstallTargetDir = targetDir
+      if (repo === '' || path === '') {
+        drawerState.externalInstallError = '请填写仓库 owner/repo 和技能路径 path'
+        void refreshAndRender()
+        return
+      }
+      if (!/^[0-9a-f]{7,40}$/i.test(pin)) {
+        drawerState.externalInstallError = 'pin 必须是 7–40 位十六进制不可变 commit SHA'
+        void refreshAndRender()
+        return
+      }
+      const cleanTarget = targetDir !== ''
+        ? targetDir
+        : 'managed/' + (path.split('/').filter(Boolean).pop() || 'skill').replace(/[^A-Za-z0-9._-]/g, '-')
+      drawerState.externalInstalling = true
+      drawerState.externalInstallError = ''
+      drawerState.externalStatus = `正在安装 ${repo}${path ? '/' + path : ''} @ ${pin.slice(0, 12)}…`
+      void refreshAndRender()
+      let res = null
+      try {
+        res = await installOneGitHubSkillRequest({
+          repo,
+          path,
+          confirm: true,
+          pin,
+          targetDir: cleanTarget,
+        })
+      } catch {
+        res = { ok: false, error: 'GitHub 技能安装失败' }
+      }
+      if (disposed) return
+      drawerState.externalInstalling = false
+      if (!res || res.ok !== true) {
+        drawerState.externalInstallError = res?.unavailable
+          ? 'GitHub 技能安装接口当前不可用（404）'
+          : (res?.error || 'GitHub 技能安装失败')
+        drawerState.statusKind = 'err'
+        drawerState.statusText = drawerState.externalInstallError
+        void refreshAndRender()
+        return
+      }
+      drawerState.externalStatus = `已安装 ${repo}/${path} @ ${pin.slice(0, 12)}`
+      drawerState.externalDrillPreview = ''
+      drawerState.statusKind = 'info'
+      drawerState.statusText = '已安装 GitHub 技能，正在刷新目录…'
+      let ledgerRes = null
+      try {
+        ledgerRes = await fetchExternalLedgerRequest()
+      } catch {
+        ledgerRes = null
+      }
+      if (disposed) return
+      if (ledgerRes && ledgerRes.ok === true) {
+        drawerState.externalLedger = extractExternalList(ledgerRes)
+        drawerState.externalLedgerLoaded = true
+        drawerState.externalLedgerUnavailable = false
+        drawerState.externalLedgerError = ''
+      }
       await refreshAndRender({ forceProbe: true })
     }
 
@@ -3738,7 +4478,7 @@ export function installSkillsManagerBridge({
      * separate action from 扫描评级 — a slow translation must not block the
      * quick rating scan, and it never refreshes GitHub.
      */
-    const handleDistillCatalog = async () => {
+    const handleDistillCatalog = async (filters = {}) => {
       if (drawerState.distilling) return
       drawerState.distilling = true
       // Batched by DESIGN: a 600-entry catalog cannot be translated in one HTTP
@@ -3746,6 +4486,18 @@ export function installSkillsManagerBridge({
       // slice (24 items, 4 per LLM round-trip) and we keep the cursor until the
       // server says nothing is left.
       const batchSize = 24
+      const activeFilters = {}
+      if (typeof filters?.category === 'string' && filters.category !== '') activeFilters.category = filters.category
+      if (typeof filters?.tier === 'string' && filters.tier !== '') activeFilters.tier = filters.tier
+      if (typeof filters?.project === 'string' && filters.project !== '') activeFilters.project = filters.project
+      if (typeof filters?.q === 'string' && filters.q !== '') activeFilters.q = filters.q
+      if (filters?.unverified === true) activeFilters.unverified = true
+      if (filters?.verified === true) activeFilters.verified = true
+      const filterKey = JSON.stringify(activeFilters)
+      if (filterKey !== String(drawerState.lastDistillFilterKey ?? '')) {
+        drawerState.distillCursor = 0
+        drawerState.lastDistillFilterKey = filterKey
+      }
       const cursor = Number.isFinite(Number(drawerState.distillCursor))
         ? Math.max(0, Math.floor(Number(drawerState.distillCursor)))
         : 0
@@ -3763,6 +4515,7 @@ export function installSkillsManagerBridge({
           maxDistill: batchSize,
           distillBatchSize: 4,
           distillCursor: cursor,
+          ...activeFilters,
         })
       } catch (err) {
         res = { ok: false, error: String(err?.message ?? err ?? '中文翻译失败') }
@@ -4220,7 +4973,7 @@ export function installSkillsManagerBridge({
         onCatalogFeedback: (skill, action) => void handleCatalogFeedback(skill, action),
         onConvergeCluster: (cluster) => void handleConvergeCluster(cluster),
         onScanCatalog: () => void handleScanCatalog(),
-        onDistillCatalog: () => void handleDistillCatalog(),
+        onDistillCatalog: (filters) => void handleDistillCatalog(filters),
         onTranslateOne: (skill) => void handleTranslateOne(skill),
         onTranslateSelected: (ids) => void handleTranslateSelected(ids),
         onToggleSelect: (id, checked) => handleToggleSelect(id, checked),
@@ -4238,6 +4991,7 @@ export function installSkillsManagerBridge({
           void handleSelectSkill(peer, 'compare')
         },
         onFilterChange: (patch) => {
+          const wasVerified = drawerState.verifiedFilter === 'verified'
           // Paging: the only mutation that never touches the filters, and the one
           // that MUST hit the server (page N+1 lives behind `offset`).
           if (patch && 'pageOffset' in patch) {
@@ -4249,31 +5003,61 @@ export function installSkillsManagerBridge({
           }
           if (patch?.resetFilters === true) {
             drawerState.tierFilter = ''
+            drawerState.verifiedFilter = ''
             drawerState.categoryFilter = ''
             drawerState.queryFilter = ''
             drawerState.projectFilter = ''
+            drawerState.libsExpanded = false
             drawerState.clusterAuditOpen = false
             drawerState.cardsExpanded = false
             drawerState.pageOffset = 0
+            drawerState.distillCursor = 0
+            drawerState.lastDistillFilterKey = ''
           } else {
-            if (patch && 'tierFilter' in patch) drawerState.tierFilter = String(patch.tierFilter ?? '')
+            if (patch && 'tierFilter' in patch) {
+              drawerState.tierFilter = String(patch.tierFilter ?? '')
+              drawerState.verifiedFilter = drawerState.tierFilter === 'verified' ? 'verified' : ''
+            }
+            if (patch && 'verifiedFilter' in patch) {
+              drawerState.verifiedFilter = patch.verifiedFilter === 'verified' ? 'verified' : ''
+              drawerState.tierFilter = drawerState.verifiedFilter === 'verified' ? 'verified' : ''
+            }
             if (patch && 'categoryFilter' in patch) drawerState.categoryFilter = String(patch.categoryFilter ?? '')
             if (patch && 'queryFilter' in patch) drawerState.queryFilter = String(patch.queryFilter ?? '')
             if (patch && 'projectFilter' in patch) drawerState.projectFilter = String(patch.projectFilter ?? '')
             if (patch && 'cardsExpanded' in patch) drawerState.cardsExpanded = patch.cardsExpanded === true
+            if (patch && 'sortBy' in patch) {
+              const nextSort = String(patch.sortBy ?? 'score')
+              drawerState.sortBy = ['score', 'tier', 'name', 'tokens'].includes(nextSort) ? nextSort : 'score'
+            }
+            if (patch && 'libsExpanded' in patch) drawerState.libsExpanded = patch.libsExpanded === true
+            if (patch && ('tierFilter' in patch || 'categoryFilter' in patch || 'queryFilter' in patch || 'projectFilter' in patch)) {
+              drawerState.distillCursor = 0
+              drawerState.lastDistillFilterKey = ''
+            }
           }
+          const sortChanged = Boolean(patch && 'sortBy' in patch)
+          const verifiedChanged = Boolean(
+            patch && ('verifiedFilter' in patch || 'tierFilter' in patch)
+            && (wasVerified || drawerState.verifiedFilter === 'verified'),
+          )
           const needsServerReprobe = Boolean(
-            (patch && ('projectFilter' in patch || 'tierFilter' in patch || 'categoryFilter' in patch || 'queryFilter' in patch || patch.resetFilters === true))
+            (patch && ('projectFilter' in patch || 'tierFilter' in patch || 'verifiedFilter' in patch || 'categoryFilter' in patch || 'queryFilter' in patch || patch.resetFilters === true))
             && catalogCache
             && (catalogCache.paging?.paged === true || (catalogCache.totalCount ?? 0) > (catalogCache.skills?.length ?? 0))
           )
-          if ((patch && 'projectFilter' in patch) || needsServerReprobe) {
+          if ((patch && 'projectFilter' in patch) || needsServerReprobe || (sortChanged && catalogCache) || (verifiedChanged && catalogCache)) {
             drawerState.pageOffset = 0
             void refreshAndRender({ forceProbe: true })
             return
           }
           void refreshAndRender()
         },
+        onToggleExternalTab: () => handleToggleExternalTab(),
+        onExternalSearch: (q) => void handleExternalSearch(q),
+        onExternalDrill: (request) => void handleExternalDrill(request),
+        onExternalInstall: (draft) => void handleExternalInstall(draft),
+        onExternalLedgerRefresh: () => void handleExternalLedgerRefresh(),
         onToggleClusterAudit: () => {
           drawerState.clusterAuditOpen = !drawerState.clusterAuditOpen
           drawerState.pageOffset = 0

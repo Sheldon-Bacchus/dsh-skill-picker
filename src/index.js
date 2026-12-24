@@ -50,6 +50,8 @@ import {
   sourceKeyForSkillPath,
 } from './skills-manager-sync.js'
 
+import { WORKFLOW_CHANNEL, WORKFLOW_LIST_METHOD } from './workflow-connection.js'
+
 /** Required services: the route registry and the prompt band. */
 export const inject = ['webServer', 'systemPrompt']
 
@@ -861,6 +863,7 @@ async function scanWorkflows(dir) {
  * @param ctx - context carrying webServer and systemPrompt.
  */
 export function apply(ctx, config = {}) {
+  const workflowsDir = config.workflowsDir ?? path.join(dshHome(), 'workflow-lite', 'workflows')
   const routeOptions = {
     ctx,
     connectionCtx: undefined,
@@ -871,9 +874,29 @@ export function apply(ctx, config = {}) {
   if (typeof ctx?.inject === 'function') {
     ctx.inject(['connection'], (connCtx) => {
       routeOptions.connectionCtx = connCtx
-      return () => {
+      connCtx.effect(() => () => {
         if (routeOptions.connectionCtx === connCtx) routeOptions.connectionCtx = undefined
-      }
+      }, 'dsh-skill-picker: track connection')
+      // Exact Connection routes use the desktop transport and admit owners only.
+      if (typeof connCtx.connection?.fetch?.register !== 'function') return
+      connCtx.effect(() => connCtx.connection.fetch.register({
+        path: `${WORKFLOW_CHANNEL}/${WORKFLOW_LIST_METHOD}`,
+        methods: ['POST'],
+        requestBody: 'buffered',
+        async fetch(request) {
+          const body = await request.json().catch(() => null)
+          if (body?.type !== 'client-request' || typeof body.rpcId !== 'string' || body.method !== WORKFLOW_LIST_METHOD) {
+            return new Response('invalid client-request envelope', { status: 400 })
+          }
+          let result
+          try {
+            result = { ok: true, value: { workflows: await scanWorkflows(workflowsDir) } }
+          } catch {
+            result = { ok: false, error: { code: 'internal', message: '无法读取工作流列表', details: {} } }
+          }
+          return Response.json({ type: 'server-response', rpcId: body.rpcId, result })
+        },
+      }), 'dsh-skill-picker: workflow connection')
     })
   }
   ctx.effect(() => {
@@ -903,7 +926,7 @@ export function apply(ctx, config = {}) {
             res.end(JSON.stringify({ ok: false, error: 'GET and HEAD only' }))
             return
           }
-          const workflows = await scanWorkflows(config.workflowsDir ?? path.join(dshHome(), 'workflow-lite', 'workflows'))
+          const workflows = await scanWorkflows(workflowsDir)
           res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
           res.end(req.method === 'HEAD' ? undefined : JSON.stringify({ ok: true, workflows }))
           return

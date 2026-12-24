@@ -37,12 +37,14 @@ import {
 import { installSlashFuzzy, invalidateSlashSkillCache, slashEnhancementMode, warmSlashSkill } from './slash-source.js'
 import { installMcpSlashSource } from './mcp-slash-source.js'
 import { McpTab } from './mcp-tab.jsx'
-import { WF_SMOKE, isTestWorkflow, selectWorkflows, workflowDraft } from './workflows.js'
+import { WF_SMOKE, isTestWorkflow, loadWorkflowList, selectWorkflows, workflowDraft } from './workflows.js'
 import { installSkillsManagerBridge } from './skills-manager-bridge.jsx'
 import { formatCatalogRatingBadge } from './skills-manager-bridge-core.js'
 import {
   applyInvocationPolicyWithLockConfirm,
+  drillGitHubSkill,
   fetchBorrowableSkills,
+  fetchExternalLedger,
   fetchSessionWorkspaceId,
   fetchSkillBundles,
   fetchSkillCatalog,
@@ -51,11 +53,13 @@ import {
   getSkillContextMenuItemCount,
   grantBorrowableSkill,
   grantSessionSkill,
+  installOneGitHubSkill,
   loadSessionSkills,
   matchCatalogSkill,
   normalizeSessionId,
   rememberActiveSessionId,
   revokeBorrowableSkill,
+  searchGitHubSkills,
   setSkillInvocationPolicy,
   submitSkillCatalogFeedback,
 } from './skill-scope-client.js'
@@ -755,34 +759,515 @@ function WorkflowTab({ query, onInsert, workflows, workflowError, workflowLoadin
 }
 
 /**
+ * Latest skill catalogue entries loaded by the ⚡ panel. The runtime `/` takeover
+ * reads this mirror through `getCatalogMeta` to decorate local skill
+ * suggestions with `[S/A/B/C]` + Chinese `oneLiner` without extra requests.
+ */
+let slashCatalogMetaCache = []
+
+function lookupSlashCatalogMeta(name) {
+  const target = typeof name === 'string' ? name.trim() : ''
+  if (target === '' || slashCatalogMetaCache.length === 0) return undefined
+  let entry = null
+  try {
+    entry = matchCatalogSkill({ name: target }, slashCatalogMetaCache)
+  } catch {
+    return undefined
+  }
+  if (entry === null || typeof entry !== 'object') return undefined
+  const rawTier = String(entry?.rating?.tier ?? entry?.ratingTier ?? '').trim().toUpperCase()
+  const ratingTier = ['S', 'A', 'B', 'C'].includes(rawTier) ? rawTier : ''
+  const rawScore = entry?.rating?.score ?? entry?.ratingScore
+  const ratingScore = rawScore !== undefined && Number.isFinite(Number(rawScore)) ? Math.round(Number(rawScore)) : undefined
+  const oneLiner = typeof entry?.summaryZh?.oneLiner === 'string'
+    ? entry.summaryZh.oneLiner.trim()
+    : (typeof entry?.oneLiner === 'string' ? entry.oneLiner.trim() : '')
+  if (ratingTier === '' && oneLiner === '') return undefined
+  return { ratingTier, ratingScore, oneLiner }
+}
+
+const EXTERNAL_PIN_PATTERN = /^[0-9a-f]{7,40}$/i
+
+const externalInputStyle = {
+  boxSizing: 'border-box',
+  minWidth: '0',
+  height: '28px',
+  padding: '0 8px',
+  borderRadius: '7px',
+  border: '1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.28))',
+  background: 'var(--dsw-alias-bg-input, rgba(128,128,128,0.08))',
+  color: 'var(--dsw-alias-label-primary, #e6ebf2)',
+  fontFamily: FONT_FAMILY,
+  fontSize: '12px',
+  outline: 'none',
+}
+
+const externalMutedStyle = {
+  fontSize: '11px',
+  lineHeight: '16px',
+  color: 'var(--dsw-alias-label-tertiary, #8a94a6)',
+  fontFamily: FONT_FAMILY,
+}
+
+const externalErrorStyle = {
+  ...externalMutedStyle,
+  color: 'var(--dsw-alias-label-error, #ff7b72)',
+}
+
+const externalRowStyle = {
+  display: 'flex',
+  alignItems: 'center',
+  gap: '6px',
+  padding: '5px 6px',
+  borderRadius: '6px',
+  border: '1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.18))',
+}
+
+const externalPromoteStyle = {
+  ...tierBadgeStyle,
+  color: '#f5c451',
+  borderColor: 'rgba(245,196,81,0.55)',
+}
+
+const externalActionStyle = {
+  ...tierBadgeStyle,
+  cursor: 'pointer',
+  fontFamily: FONT_FAMILY,
+  padding: '4px 8px',
+  color: 'var(--dsw-alias-brand-primary, #4cc9f0)',
+  borderColor: 'var(--dsw-alias-border-l1, rgba(76,201,240,0.45))',
+}
+
+function normalizeExternalCandidate(raw) {
+  const item = raw && typeof raw === 'object' ? raw : {}
+  const pickString = (...values) => {
+    for (const value of values) {
+      if (typeof value === 'string' && value.trim() !== '') return value.trim()
+    }
+    return ''
+  }
+  const repo = pickString(item.repo, item.repoFullName, item.repo_full_name, item.fullName, item.full_name, item.ownerRepo, item.owner_repo)
+  const path = pickString(item.path, item.skillPath, item.skill_path, item.dir, item.directory)
+  const name = pickString(item.skillName, item.skill_name, item.name, item.skill, item.id)
+  const description = pickString(item.description, item.summary, item.desc)
+  const starsRaw = item.stars ?? item.stargazers_count ?? item.starCount
+  const stars = starsRaw !== undefined && starsRaw !== null && Number.isFinite(Number(starsRaw)) ? Number(starsRaw) : null
+  return { repo, path, name, description, stars }
+}
+
+function extractExternalList(res) {
+  if (Array.isArray(res)) return res
+  if (!res || typeof res !== 'object') return []
+  const candidates = [
+    res.items,
+    res.entries,
+    res.ledger,
+    res.skills,
+    res.results,
+    res.matches,
+    res.repositories,
+    res.data?.items,
+    res.data?.entries,
+    res.ledger?.items,
+    res.ledger?.entries,
+    res.result?.items,
+    res.result?.entries,
+  ]
+  for (const candidate of candidates) {
+    if (Array.isArray(candidate)) return candidate
+  }
+  return []
+}
+
+function describeExternalPreview(res) {
+  const preview = res?.preview && typeof res.preview === 'object'
+    ? res.preview
+    : (res?.skill && typeof res.skill === 'object' ? res.skill : res)
+  const lines = ['只读预览（尚未安装）']
+  const pickString = (...values) => {
+    for (const value of values) {
+      if (typeof value === 'string' && value.trim() !== '') return value.trim()
+    }
+    return ''
+  }
+  const name = pickString(preview?.skillName, preview?.name, res?.name)
+  const repo = pickString(preview?.repo, res?.repo)
+  const skillPath = pickString(preview?.path, res?.path)
+  if (name !== '') lines.push(`名称：${name}`)
+  if (repo !== '') lines.push(`仓库：${repo}`)
+  if (skillPath !== '') lines.push(`路径：${skillPath}`)
+  const description = pickString(preview?.description, preview?.summary)
+  if (description !== '') lines.push(`说明：${description}`)
+  const skillMd = preview?.skillMd ?? preview?.skill_md ?? preview?.content ?? preview?.body
+  if (typeof skillMd === 'string' && skillMd.trim() !== '') {
+    lines.push('--- SKILL.md ---')
+    lines.push(skillMd.trim())
+  }
+  const filesRaw = preview?.files ?? preview?.fileList ?? preview?.tree
+  if (Array.isArray(filesRaw)) {
+    const fileNames = filesRaw
+      .map((file) => (typeof file === 'string' ? file : String(file?.path ?? file?.name ?? '')))
+      .filter(Boolean)
+    if (fileNames.length > 0) lines.push(`文件：${fileNames.join('、')}`)
+  }
+  return lines.join('\n')
+}
+
+/**
+ * Compact 「外部搜索 / 账本」 view: GitHub skill search + read-only drill +
+ * SHA-pinned explicit install + external install ledger. All four helpers
+ * degrade gracefully on 404 / `unavailable`; nothing here throws into the
+ * surrounding ⚡ tabs.
+ */
+function ExternalFunnelTab({ onInstalled }) {
+  const [searchInput, setSearchInput] = useState('')
+  const [searchQuery, setSearchQuery] = useState('')
+  const [searchLoading, setSearchLoading] = useState(false)
+  const [searchError, setSearchError] = useState('')
+  const [searchItems, setSearchItems] = useState([])
+  const [searched, setSearched] = useState(false)
+  const [drillLoadingKey, setDrillLoadingKey] = useState('')
+  const [drillPreview, setDrillPreview] = useState('')
+  const [drillError, setDrillError] = useState('')
+  const [installRepo, setInstallRepo] = useState('')
+  const [installPath, setInstallPath] = useState('')
+  const [installPin, setInstallPin] = useState('')
+  const [installTargetDir, setInstallTargetDir] = useState('')
+  const [installing, setInstalling] = useState(false)
+  const [installError, setInstallError] = useState('')
+  const [installNote, setInstallNote] = useState('')
+  const [ledgerItems, setLedgerItems] = useState([])
+  const [ledgerLoading, setLedgerLoading] = useState(false)
+  const [ledgerLoaded, setLedgerLoaded] = useState(false)
+  const [ledgerUnavailable, setLedgerUnavailable] = useState(false)
+  const [ledgerError, setLedgerError] = useState('')
+  const [ledgerTick, setLedgerTick] = useState(0)
+
+  useEffect(() => {
+    let cancelled = false
+    setLedgerLoading(true)
+    setLedgerError('')
+    Promise.resolve()
+      .then(() => fetchExternalLedger())
+      .then((res) => {
+        if (cancelled) return
+        setLedgerLoaded(true)
+        if (!res || res.ok !== true) {
+          setLedgerItems([])
+          setLedgerUnavailable(res?.unavailable === true)
+          setLedgerError(res?.unavailable === true
+            ? '外部账本当前不可用（404），其余功能不受影响'
+            : `加载外部账本失败：${res?.error ?? '未知错误'}`)
+          return
+        }
+        setLedgerUnavailable(false)
+        setLedgerItems(extractExternalList(res))
+      })
+      .catch((cause) => {
+        if (cancelled) return
+        setLedgerLoaded(true)
+        setLedgerUnavailable(false)
+        setLedgerItems([])
+        setLedgerError(`加载外部账本失败：${String(cause?.message ?? cause)}`)
+      })
+      .finally(() => {
+        if (!cancelled) setLedgerLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [ledgerTick])
+
+  const runSearch = async () => {
+    const q = searchInput.trim()
+    setSearchQuery(q)
+    if (q === '') {
+      setSearchError('请输入 GitHub 技能关键词或 owner/repo')
+      setSearchItems([])
+      setSearched(false)
+      return
+    }
+    setSearchLoading(true)
+    setSearchError('')
+    try {
+      const res = await searchGitHubSkills(q)
+      if (!res || res.ok !== true) {
+        setSearchItems([])
+        setSearchError(res?.unavailable === true
+          ? 'GitHub 外部搜索当前不可用（404），其余功能不受影响'
+          : `GitHub 搜索失败：${res?.error ?? '未知错误'}`)
+      } else {
+        setSearchItems(extractExternalList(res))
+      }
+    } catch (cause) {
+      setSearchItems([])
+      setSearchError(`GitHub 搜索失败：${String(cause?.message ?? cause)}`)
+    } finally {
+      setSearchLoading(false)
+      setSearched(true)
+    }
+  }
+
+  const runDrill = async (candidate) => {
+    const repo = candidate.repo
+    const path = candidate.path
+    if (repo === '') {
+      setDrillError('该结果缺少仓库名，无法只读预览')
+      return
+    }
+    const key = `${repo}|${path}`
+    setDrillLoadingKey(key)
+    setDrillError('')
+    setDrillPreview('')
+    try {
+      const res = await drillGitHubSkill({ repo, path, q: searchQuery })
+      if (!res || res.ok !== true) {
+        setDrillError(res?.unavailable === true
+          ? 'GitHub 只读预览当前不可用（404），其余功能不受影响'
+          : `读取只读预览失败：${res?.error ?? '未知错误'}`)
+      } else {
+        setDrillPreview(describeExternalPreview({ ...res, repo, path }))
+        setInstallRepo(repo)
+        setInstallPath(path)
+        setInstallError('')
+        setInstallNote('只读预览已加载（尚未安装；请填写不可变 commit SHA）')
+      }
+    } catch (cause) {
+      setDrillError(`读取只读预览失败：${String(cause?.message ?? cause)}`)
+    } finally {
+      setDrillLoadingKey('')
+    }
+  }
+
+  const install = async () => {
+    const repo = installRepo.trim()
+    const path = installPath.trim()
+    const pin = installPin.trim()
+    const targetDir = installTargetDir.trim()
+    setInstallRepo(repo)
+    setInstallPath(path)
+    setInstallPin(pin)
+    setInstallTargetDir(targetDir)
+    setInstallNote('')
+    if (repo === '' || path === '') {
+      setInstallError('请填写仓库 owner/repo 和技能路径 path')
+      return
+    }
+    if (!EXTERNAL_PIN_PATTERN.test(pin)) {
+      setInstallError('pin 必须是 7–40 位十六进制不可变 commit SHA（分支名不可用）')
+      return
+    }
+    const cleanTarget = targetDir !== ''
+      ? targetDir
+      : `managed/${(path.split('/').filter(Boolean).pop() ?? 'skill').replace(/[^A-Za-z0-9._-]/g, '-')}`
+    setInstalling(true)
+    setInstallError('')
+    try {
+      const res = await installOneGitHubSkill({ repo, path, pin, targetDir: cleanTarget, confirm: true })
+      if (!res || res.ok !== true) {
+        setInstallError(res?.unavailable === true
+          ? 'GitHub 技能安装接口当前不可用（404），其余功能不受影响'
+          : `安装失败：${res?.error ?? '未知错误'}`)
+        return
+      }
+      setInstallNote(`已安装 ${repo}/${path} @ ${pin.slice(0, 12)}`)
+      setDrillPreview('')
+      setLedgerTick((tick) => tick + 1)
+      onInstalled?.()
+    } catch (cause) {
+      setInstallError(`安装失败：${String(cause?.message ?? cause)}`)
+    } finally {
+      setInstalling(false)
+    }
+  }
+
+  return (
+    <div
+      data-external-funnel="1"
+      style={{ display: 'flex', flexDirection: 'column', gap: '6px', padding: '6px 8px 10px', overflowY: 'auto', flex: '1', minHeight: 0 }}
+    >
+      <div style={externalMutedStyle}>GitHub 技能：只读预览；安装必须填写 7–40 位十六进制 commit SHA 并显式确认。</div>
+      <div style={{ display: 'flex', gap: '4px', alignItems: 'center' }}>
+        <input
+          data-external-search-input="1"
+          value={searchInput}
+          onChange={(event) => setSearchInput(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter') {
+              event.preventDefault()
+              void runSearch()
+            }
+          }}
+          placeholder="关键词 / owner/repo（如 pdf skill）"
+          style={{ ...externalInputStyle, flex: '1' }}
+          autoFocus
+        />
+        <button
+          type="button"
+          data-external-search-btn="1"
+          disabled={searchLoading}
+          onClick={() => void runSearch()}
+          style={{ ...externalActionStyle, cursor: searchLoading ? 'default' : 'pointer' }}
+        >
+          {searchLoading ? '搜索中…' : '搜索'}
+        </button>
+      </div>
+      {searchError !== '' && <div data-external-search-error="1" style={externalErrorStyle}>{searchError}</div>}
+      {searchItems.length > 0 && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', maxHeight: '150px', overflowY: 'auto' }}>
+          {searchItems.map((raw, index) => {
+            const candidate = normalizeExternalCandidate(raw)
+            const key = `${candidate.repo}|${candidate.path}|${candidate.name}|${index}`
+            const drillKey = `${candidate.repo}|${candidate.path}`
+            return (
+              <div key={key} data-external-item="1" style={externalRowStyle}>
+                <div style={{ display: 'flex', flexDirection: 'column', flex: '1', minWidth: 0 }}>
+                  <span style={{ ...nameStyle, fontSize: '12px', lineHeight: '18px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {candidate.name || '(未命名技能)'}
+                    {candidate.stars !== null && (
+                      <span style={{ ...externalMutedStyle, marginLeft: '6px' }}>★ {candidate.stars}</span>
+                    )}
+                  </span>
+                  <span style={externalMutedStyle}>{[candidate.repo, candidate.path].filter(Boolean).join(' · ')}</span>
+                  {candidate.description !== '' && (
+                    <span style={{ ...descStyle, fontSize: '11px' }} title={candidate.description}>{candidate.description}</span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  data-external-drill-btn="1"
+                  disabled={candidate.repo === '' || drillLoadingKey !== ''}
+                  onClick={() => void runDrill(candidate)}
+                  style={{ ...externalActionStyle, background: 'transparent', cursor: candidate.repo === '' ? 'default' : 'pointer' }}
+                >
+                  {drillLoadingKey === drillKey ? '读取中…' : '只读预览'}
+                </button>
+              </div>
+            )
+          })}
+        </div>
+      )}
+      {searched && !searchLoading && searchError === '' && searchItems.length === 0 && (
+        <div style={externalMutedStyle}>没有找到匹配的 GitHub 技能</div>
+      )}
+      {drillError !== '' && <div data-external-drill-error="1" style={externalErrorStyle}>{drillError}</div>}
+      {drillPreview !== '' && (
+        <pre
+          data-external-preview="1"
+          style={{
+            margin: 0,
+            padding: '6px 8px',
+            maxHeight: '140px',
+            overflow: 'auto',
+            whiteSpace: 'pre-wrap',
+            borderRadius: '6px',
+            background: 'var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,0.12))',
+            color: 'var(--dsw-alias-label-secondary, #c9d2e0)',
+            fontFamily: 'var(--ds-font-family-code, ui-monospace, monospace)',
+            fontSize: '11px',
+            lineHeight: '16px',
+          }}
+        >
+          {drillPreview}
+        </pre>
+      )}
+      <div style={{ ...externalMutedStyle, marginTop: '2px' }}>按 SHA 安装（显式确认 confirm: true）</div>
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px' }}>
+        <input data-external-repo-input="1" value={installRepo} onChange={(event) => setInstallRepo(event.target.value)} placeholder="仓库 owner/repo" style={{ ...externalInputStyle, flex: '1 1 46%' }} />
+        <input data-external-path-input="1" value={installPath} onChange={(event) => setInstallPath(event.target.value)} placeholder="技能路径 skills/foo" style={{ ...externalInputStyle, flex: '1 1 46%' }} />
+        <input data-external-pin-input="1" value={installPin} onChange={(event) => setInstallPin(event.target.value)} placeholder="commit SHA（7–40 位十六进制）" style={{ ...externalInputStyle, flex: '1 1 60%' }} />
+        <input data-external-targetdir-input="1" value={installTargetDir} onChange={(event) => setInstallTargetDir(event.target.value)} placeholder="targetDir（可选，默认 managed/…）" style={{ ...externalInputStyle, flex: '1 1 36%' }} />
+      </div>
+      <div>
+        <button
+          type="button"
+          data-external-install-btn="1"
+          disabled={installing}
+          onClick={() => void install()}
+          style={{ ...externalActionStyle, cursor: installing ? 'default' : 'pointer' }}
+          title="显式确认并按不可变 commit SHA 安装"
+        >
+          {installing ? '安装中…' : '确认按 SHA 安装'}
+        </button>
+      </div>
+      {installError !== '' && <div data-external-install-error="1" style={externalErrorStyle}>{installError}</div>}
+      {installNote !== '' && <div data-external-install-note="1" style={externalMutedStyle}>{installNote}</div>}
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: '4px', paddingTop: '6px', borderTop: '1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.18))' }}>
+        <span style={{ ...externalMutedStyle, fontSize: '12px' }}>外部安装账本</span>
+        <button
+          type="button"
+          data-external-ledger-refresh="1"
+          disabled={ledgerLoading}
+          onClick={() => setLedgerTick((tick) => tick + 1)}
+          style={{ ...externalActionStyle, background: 'transparent', cursor: ledgerLoading ? 'default' : 'pointer' }}
+        >
+          {ledgerLoading ? '刷新中…' : '刷新账本'}
+        </button>
+      </div>
+      {ledgerError !== '' && <div data-external-ledger-error="1" style={externalErrorStyle}>{ledgerError}</div>}
+      {ledgerLoading && ledgerItems.length === 0 ? (
+        <div style={externalMutedStyle}>正在加载外部账本…</div>
+      ) : ledgerItems.length === 0 ? (
+        ledgerLoaded && !ledgerUnavailable && ledgerError === ''
+          ? <div style={externalMutedStyle}>暂无外部安装账本记录</div>
+          : null
+      ) : (
+        <div data-external-ledger="1" style={{ display: 'flex', flexDirection: 'column', gap: '4px', maxHeight: '150px', overflowY: 'auto' }}>
+          {ledgerItems.map((raw, index) => {
+            const candidate = normalizeExternalCandidate(raw)
+            const item = raw && typeof raw === 'object' ? raw : {}
+            const usesRaw = item.uses ?? item.useCount ?? item.use_count ?? 0
+            const uses = Number.isFinite(Number(usesRaw)) ? Number(usesRaw) : 0
+            const promoteSuggested = item.promoteSuggested === true || item.promoteSuggested === 'true' || item.promoteSuggested === 1
+            return (
+              <div
+                key={`ledger-${candidate.repo}|${candidate.path}|${index}`}
+                data-external-ledger-item="1"
+                data-external-promote-suggested={promoteSuggested ? 'true' : 'false'}
+                style={externalRowStyle}
+              >
+                <div style={{ display: 'flex', flexDirection: 'column', flex: '1', minWidth: 0 }}>
+                  <span style={{ ...nameStyle, fontSize: '12px', lineHeight: '18px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {candidate.name || candidate.repo || '(未命名)'}
+                  </span>
+                  <span style={externalMutedStyle}>{[candidate.repo, candidate.path].filter(Boolean).join(' · ')}</span>
+                </div>
+                <span style={externalMutedStyle}>uses {uses}</span>
+                {promoteSuggested && <span style={externalPromoteStyle}>建议转本地</span>}
+              </div>
+            )
+          })}
+        </div>
+      )}
+    </div>
+  )
+}
+
+/**
  * The picker control for the composer's right tool row. Rendered by the slot
  * renderer with the composed props: owner InputZone (`session`, `input`) plus
  * the framework session kit (`useInput`, `inputActions`).
  */
 function SkillPickerButton(props) {
+  const { listWorkflows } = props
   const [open, setOpen] = useState(false)
   const [activeTab, setActiveTab] = useState('skills')
   const [workflows, setWorkflows] = useState([])
   const [workflowError, setWorkflowError] = useState('')
   const [workflowLoading, setWorkflowLoading] = useState(false)
   useEffect(() => {
-    if (!open) return undefined
+    if (!open || activeTab !== 'workflow') return undefined
     const controller = new AbortController()
     let current = true
     setWorkflowLoading(true)
     setWorkflowError('')
     setWorkflows([])
-    fetch('/dsh-skill-picker/workflows', { signal: controller.signal })
-      .then(async (response) => {
-        if (!response.ok) throw new Error(`HTTP ${response.status}`)
-        const data = await response.json()
-        if (!data.ok || !Array.isArray(data.workflows)) throw new Error(data.error || '响应格式错误')
-        if (current) setWorkflows(data.workflows)
-      })
+    listWorkflows(controller.signal)
+      .then((items) => { if (current) setWorkflows(items) })
       .catch((error) => { if (current) setWorkflowError(error.message) })
       .finally(() => { if (current) setWorkflowLoading(false) })
     return () => { current = false; controller.abort() }
-  }, [open, activeTab])
+  }, [open, activeTab, listWorkflows])
   const [recommended, setRecommended] = useState([])
   const [recommendedMcp, setRecommendedMcp] = useState([])
   const [skills, setSkills] = useState(undefined)
@@ -1061,10 +1546,12 @@ function SkillPickerButton(props) {
     if (seq !== catalogSeqRef.current) return
     if (!res?.ok || !Array.isArray(res.skills)) {
       setCatalogSkills([])
+      slashCatalogMetaCache = []
       setExpandedCardKey('')
       return
     }
     setCatalogSkills(res.skills)
+    slashCatalogMetaCache = res.skills
   }, [])
 
   const handleQuickFeedback = async (catalogEntry, action) => {
@@ -1659,7 +2146,7 @@ function SkillPickerButton(props) {
   }
 
   const onKeyDown = (event) => {
-    if (event.key === 'Tab' && activeTab !== 'workflow' && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey) {
+    if (event.key === 'Tab' && (activeTab === 'skills' || activeTab === 'mcp') && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey) {
       event.preventDefault()
       setActiveTab(activeTab === 'skills' ? 'mcp' : 'workflow')
       setQuery('')
@@ -1763,19 +2250,43 @@ function SkillPickerButton(props) {
             >
               工作流
             </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'external'}
+              onClick={() => {
+                setActiveTab('external')
+                setQuery('')
+              }}
+              title="外部搜索 / 账本"
+              style={{ ...tabButtonStyle, fontSize: '11px', padding: '0', ...(activeTab === 'external' ? tabButtonActiveStyle : {}) }}
+            >
+              外部搜索/账本
+            </button>
           </div>
-          <input
-            ref={searchRef}
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            onKeyDown={onKeyDown}
-            onFocus={() => setSearchFocus(true)}
-            onBlur={() => setSearchFocus(false)}
-            placeholder={activeTab === 'workflow' ? '搜索工作流、交接或验收…' : activeTab === 'mcp' ? '搜索 MCP 组或服务…（Tab 看工作流）' : '搜索技能…（↑↓ 选择，Enter 插入，Tab 切 MCP）'}
-            style={{ ...searchStyle, ...(searchFocus ? searchFocusStyle : {}) }}
-            autoFocus
-          />
-          {activeTab === 'workflow' ? (
+          {activeTab !== 'external' && (
+            <input
+              ref={searchRef}
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              onKeyDown={onKeyDown}
+              onFocus={() => setSearchFocus(true)}
+              onBlur={() => setSearchFocus(false)}
+              placeholder={activeTab === 'workflow' ? '搜索工作流、交接或验收…' : activeTab === 'mcp' ? '搜索 MCP 组或服务…（Tab 看工作流）' : '搜索技能…（↑↓ 选择，Enter 插入，Tab 切 MCP）'}
+              style={{ ...searchStyle, ...(searchFocus ? searchFocusStyle : {}) }}
+              autoFocus
+            />
+          )}
+          {activeTab === 'external' ? (
+            <ExternalFunnelTab
+              onInstalled={() => {
+                void loadCatalog()
+                void load()
+                void loadDisabled()
+                if (borrowOpen) void runBorrowSearch(borrowQuery, { refresh: true })
+              }}
+            />
+          ) : activeTab === 'workflow' ? (
             <WorkflowTab query={query} onInsert={insertIntoComposer} workflows={workflows} workflowError={workflowError} workflowLoading={workflowLoading} />
           ) : activeTab === 'mcp' ? (
             <McpTab
@@ -2707,6 +3218,8 @@ export function apply(ctx) {
       return undefined
     }
   }
+  const listWorkflows = (signal) => loadWorkflowList(safeGetClientService('connection'), signal)
+
   const listSkills = async (sessionId) => {
     const remoteSkills = safeGetClientService('remote.skills')
       ?? (() => {
@@ -2772,6 +3285,7 @@ export function apply(ctx) {
         ...props,
         cwd,
         listSkills,
+        listWorkflows,
       })
     }
     const dispose = ctx.slots.inject('conversation.input.right', () =>
@@ -2833,6 +3347,25 @@ export function apply(ctx) {
     }
   }, 'dsh-skill-picker: fuzzy matcher for official / source')
 
+  // Warm the catalogue mirror so the runtime `/` takeover can decorate local
+  // skill suggestions with `[S/A/B/C]` + Chinese oneLiner before the ⚡ panel
+  // has ever been opened in this page session.
+  ctx.effect(() => {
+    if (slashCatalogMetaCache.length > 0) return () => {}
+    let cancelled = false
+    void fetchSkillCatalog({}, {})
+      .then((res) => {
+        if (cancelled) return
+        if (res?.ok && Array.isArray(res.skills) && res.skills.length > 0 && slashCatalogMetaCache.length === 0) {
+          slashCatalogMetaCache = res.skills
+        }
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, 'dsh-skill-picker: warm catalog metadata for / enrichment')
+
   // Take the official `/` source over at runtime (issue #14): the same three
   // upgrades the file patch applies, without writing to disk.
   ctx.effect(() => {
@@ -2859,6 +3392,9 @@ export function apply(ctx) {
       order: -1,
       onPick: trackPick,
       list: (session) => listSkills(session?.sessionId),
+      // Decorate local `/` suggestions from the already-loaded catalogue
+      // (no extra fetch per keystroke; harmless extra option if unsupported).
+      getCatalogMeta: (name) => lookupSlashCatalogMeta(name),
       borrowSource: ({ sessionId, query, signal }) => {
         rememberActiveSessionId(sessionId, { ignoreEmpty: true })
         const sid = normalizeSessionId(sessionId)

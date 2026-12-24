@@ -59,6 +59,85 @@ const MAX_BORROW_CANDIDATES = 20
 const BORROW_BASE_TTL_MS = 30000
 const BORROW_QUERY_TTL_MS = 10000
 const BORROW_DEBOUNCE_MS = 180
+const MAX_SLASH_DESCRIPTION_CHARS = 160
+
+/**
+ * Format the secondary line shown for a `/` skill candidate.
+ *
+ * Prefers the Chinese one-liner but keeps a leading rating tier and an optional
+ * scope prefix (`跨项目 · `). Falls back to the original description when no
+ * Chinese summary exists, never repeats identical text, and clamps the result
+ * so a single candidate cannot blow up the `/` popup.
+ *
+ * Pure: used both for cross-project borrow candidates and for enriching local
+ * candidates with catalogue metadata.
+ */
+export function formatSlashSkillDescription({
+  ratingTier,
+  ratingScore,
+  oneLiner,
+  description,
+  prefix,
+  maxLength,
+} = {}) {
+  void ratingScore
+  const clean = (value) => String(value ?? '').replace(/\s+/g, ' ').trim()
+  const tier = clean(ratingTier).replace(/^\[|\]$/g, '').toUpperCase()
+  const summary = clean(oneLiner)
+  const fallback = clean(description)
+  const rawPrefix = clean(prefix)
+  const lead = rawPrefix === '' ? '' : `${rawPrefix} `
+  const tierTag = tier === '' ? '' : `[${tier}] `
+  // Prefer the Chinese summary; identical text would otherwise be shown twice.
+  const body = summary !== '' ? summary : fallback
+  if (body === '' && tierTag === '') return rawPrefix
+  const joined = `${lead}${tierTag}${body}`.trim()
+  const limit = Number.isFinite(maxLength) && maxLength > 0
+    ? Math.floor(maxLength)
+    : MAX_SLASH_DESCRIPTION_CHARS
+  if (joined.length <= limit) return joined
+  return `${joined.slice(0, Math.max(0, limit - 1))}…`
+}
+
+/**
+ * Enrich local slash candidates with catalogue display metadata.
+ *
+ * Always returns fresh copies for enriched entries so the host's original
+ * candidate objects are never mutated. A missing or throwing callback leaves
+ * the list untouched; name/text/onPick are preserved verbatim.
+ */
+function enrichLocalSlashCandidates(items, getCatalogMeta) {
+  if (!Array.isArray(items) || typeof getCatalogMeta !== 'function') return items
+  try {
+    return items.map((item) => {
+      if (item === null || typeof item !== 'object') return item
+      const name = typeof item.name === 'string' ? item.name : ''
+      if (name === '') return item
+      let meta
+      try {
+        meta = getCatalogMeta(name)
+      } catch {
+        return item
+      }
+      if (meta === null || typeof meta !== 'object') return item
+      try {
+        const current = typeof item.description === 'string' ? item.description : ''
+        const formatted = formatSlashSkillDescription({
+          ratingTier: meta.ratingTier,
+          ratingScore: meta.ratingScore,
+          oneLiner: meta.oneLiner,
+          description: current,
+        })
+        if (formatted === current) return item
+        return { ...item, description: formatted }
+      } catch {
+        return item
+      }
+    })
+  } catch {
+    return items
+  }
+}
 
 /**
  * Our own copy of the full display list, per Session.
@@ -307,6 +386,9 @@ function buildBorrowCandidates(cacheKey, localItems, query) {
 
     const projectName = String(item.projectName ?? item.project ?? item.workspaceName ?? item.scopeLabel ?? '').trim()
     const rawDesc = String(item.description ?? '').trim()
+    const oneLiner = String(
+      item.oneLiner ?? item.corePurpose ?? item.summaryZh?.oneLiner ?? item.summaryZh?.corePurpose ?? '',
+    ).trim()
     const displayLabel = String(item.displayLabel ?? (projectName ? `${projectName}/${name}` : name)).trim()
 
     let rankScore = 0
@@ -327,6 +409,9 @@ function buildBorrowCandidates(cacheKey, localItems, query) {
       name,
       projectName,
       description: rawDesc,
+      ratingTier: item.ratingTier,
+      ratingScore: item.ratingScore,
+      oneLiner,
       stableSkillId,
     })
   }
@@ -337,7 +422,13 @@ function buildBorrowCandidates(cacheKey, localItems, query) {
     const prefix = item.projectName ? `[跨项目·${item.projectName}] ` : '[跨项目] '
     return {
       name: item.name,
-      description: item.description ? `${prefix}${item.description}` : prefix,
+      description: formatSlashSkillDescription({
+        ratingTier: item.ratingTier,
+        ratingScore: item.ratingScore,
+        oneLiner: item.oneLiner,
+        description: item.description,
+        prefix,
+      }),
       section: BORROW_SECTION_LABEL,
       borrowCandidate: true,
       stableSkillId: item.stableSkillId,
@@ -424,7 +515,7 @@ export function findSkillSource(service) {
  * @returns a disposer, or undefined when nothing was taken over.
  */
 export function wrapSkillSource(source, hooks = {}) {
-  const { rank, order, onPick, borrowSource, onBorrowPick } = hooks
+  const { rank, order, onPick, borrowSource, onBorrowPick, getCatalogMeta } = hooks
   if (source === null || typeof source !== 'object') return undefined
   if (isSkillSourceWrapped(source)) return undefined
   // A frozen or sealed source cannot take the wrapper, and a failed assignment
@@ -530,6 +621,7 @@ export function wrapSkillSource(source, hooks = {}) {
   }
 
   const applyRank = typeof rank === 'function' ? rank : (items) => items
+  const enrichLocal = (items) => enrichLocalSlashCandidates(items, getCatalogMeta)
 
   const wrappedCandidates = (typeof rank === 'function' || typeof fetchBorrow === 'function') && typeof original.candidates === 'function'
     ? async function candidates(projection, args) {
@@ -557,6 +649,7 @@ export function wrapSkillSource(source, hooks = {}) {
           } catch {
             localRanked = cached
           }
+          localRanked = enrichLocal(localRanked)
           try {
             const borrowCandidates = buildBorrowCandidates(cacheKey, cached, query)
             return borrowCandidates.length > 0 ? [...localRanked, ...borrowCandidates] : localRanked
@@ -583,6 +676,7 @@ export function wrapSkillSource(source, hooks = {}) {
           // Ranking is an enhancement: a picker bug must never break the menu.
           localRanked = everything
         }
+        localRanked = enrichLocal(localRanked)
         try {
           const borrowCandidates = buildBorrowCandidates(cacheKey, everything, query)
           return borrowCandidates.length > 0 ? [...localRanked, ...borrowCandidates] : localRanked
@@ -724,7 +818,7 @@ export function wrapSkillSource(source, hooks = {}) {
  * @returns a source object for `inputTriggers.registerSource`.
  */
 export function fallbackSource(hooks = {}) {
-  const { rank, order, onPick, list } = hooks
+  const { rank, order, onPick, list, getCatalogMeta } = hooks
   let lastSessionId
   return {
     trigger: SKILL_SOURCE.trigger,
@@ -745,9 +839,9 @@ export function fallbackSource(hooks = {}) {
         items = []
       }
       if (!Array.isArray(items)) return []
-      if (typeof rank !== 'function') return items
+      if (typeof rank !== 'function') return enrichLocalSlashCandidates(items, getCatalogMeta)
       try {
-        return rank(items, query, sid)
+        return enrichLocalSlashCandidates(rank(items, query, sid), getCatalogMeta)
       } catch {
         return items
       }
@@ -785,6 +879,10 @@ export function fallbackSource(hooks = {}) {
 export function installSlashFuzzy(inputTriggers, hooks = {}, options = {}) {
   const maxAttempts = options.attempts ?? 40
   const intervalMs = options.intervalMs ?? 250
+  const getCatalogMeta = typeof hooks.getCatalogMeta === 'function'
+    ? hooks.getCatalogMeta
+    : (typeof options.getCatalogMeta === 'function' ? options.getCatalogMeta : undefined)
+  const effectiveHooks = getCatalogMeta === undefined ? hooks : { ...hooks, getCatalogMeta }
   let restore
   let timer
   let attempts = 0
@@ -804,7 +902,7 @@ export function installSlashFuzzy(inputTriggers, hooks = {}, options = {}) {
           const register = inputTriggers?.registerSource
           if (typeof register === 'function' && typeof hooks.list === 'function') {
             try {
-              const unregister = register.call(inputTriggers, fallbackSource(hooks))
+              const unregister = register.call(inputTriggers, fallbackSource(effectiveHooks))
               restore = () => {
                 try { if (typeof unregister === 'function') unregister() } catch { /* already gone */ }
                 if (enhancementMode === 'fallback') enhancementMode = undefined
@@ -830,7 +928,7 @@ export function installSlashFuzzy(inputTriggers, hooks = {}, options = {}) {
       }
       // Already wrapped (a previous install, or an HMR re-apply): stop retrying
       // and leave the existing wrapper in place.
-      restore = wrapSkillSource(source, hooks) ?? (() => {})
+      restore = wrapSkillSource(source, effectiveHooks) ?? (() => {})
     } catch {
       // Never let the takeover attempt escape into the client boot.
       restore = () => {}

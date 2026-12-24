@@ -1217,6 +1217,13 @@ export async function fetchSkillCatalog(filters = {}, opts = {}) {
   if (filters?.unverified === true || filters?.unverified === 'true' || filters?.unverified === '1') {
     params.set('unverified', 'true')
   }
+  if (filters?.verified === true) {
+    params.set('verified', '1')
+  }
+  const sort = typeof filters?.sort === 'string' ? filters.sort.trim() : ''
+  if (sort === 'score' || sort === 'tier' || sort === 'name' || sort === 'tokens') {
+    params.set('sort', sort)
+  }
   // Cross-project library scope: accept both spellings so callers can pass the
   // drawer's `projectFilter` straight through as `{ project }` or `{ library }`.
   const projectScope = String(filters?.project ?? filters?.library ?? '').trim()
@@ -1520,6 +1527,89 @@ export async function scanSkillCatalog(payload = {}, opts = {}) {
       }
     }
     return { ok: false, unavailable: false, error: String(cause?.message ?? cause ?? '扫描评级失败') }
+  }
+}
+
+/**
+ * Thin 404-safe helpers for the GitHub funnel + external ledger endpoints.
+ * Every helper returns `{ ok:false, unavailable:true }` on 404 (via
+ * `parseCatalogApiResponse`) and never throws.
+ */
+export async function fetchExternalLedger(opts = {}) {
+  try {
+    const res = await fetch('/dsh-skill-scope/catalog/external-ledger', {
+      method: 'GET',
+      headers: SCOPE_POLICY_HEADERS,
+      signal: opts?.signal,
+    })
+    return await parseCatalogApiResponse(res, '读取外部技能台账失败')
+  } catch (cause) {
+    if (cause?.name === 'AbortError') {
+      return { ok: false, aborted: true, unavailable: false, error: '已取消' }
+    }
+    return { ok: false, unavailable: false, error: String(cause?.message ?? cause ?? '读取外部技能台账失败') }
+  }
+}
+
+export async function searchGitHubSkills(query = '', opts = {}) {
+  const params = new URLSearchParams()
+  const q = String(query ?? '').trim()
+  if (q !== '') params.set('q', q)
+  for (const key of ['limit', 'offset']) {
+    const n = Number(opts?.[key])
+    if (Number.isFinite(n) && n >= 0) params.set(key, String(Math.floor(n)))
+  }
+  const qs = params.toString()
+  try {
+    const res = await fetch('/dsh-skill-scope/catalog/github-search' + (qs ? '?' + qs : ''), {
+      method: 'GET',
+      headers: SCOPE_POLICY_HEADERS,
+      signal: opts?.signal,
+    })
+    return await parseCatalogApiResponse(res, '搜索 GitHub 技能失败')
+  } catch (cause) {
+    if (cause?.name === 'AbortError') {
+      return { ok: false, aborted: true, unavailable: false, error: '已取消' }
+    }
+    return { ok: false, unavailable: false, error: String(cause?.message ?? cause ?? '搜索 GitHub 技能失败') }
+  }
+}
+
+export async function drillGitHubSkill({ repo = '', path = '', q = '' } = {}, opts = {}) {
+  const params = new URLSearchParams()
+  if (String(repo ?? '').trim() !== '') params.set('repo', String(repo).trim())
+  if (String(path ?? '').trim() !== '') params.set('path', String(path).trim())
+  if (String(q ?? '').trim() !== '') params.set('q', String(q).trim())
+  const qs = params.toString()
+  try {
+    const res = await fetch('/dsh-skill-scope/catalog/github-drill' + (qs ? '?' + qs : ''), {
+      method: 'GET',
+      headers: SCOPE_POLICY_HEADERS,
+      signal: opts?.signal,
+    })
+    return await parseCatalogApiResponse(res, '查看 GitHub 技能详情失败')
+  } catch (cause) {
+    if (cause?.name === 'AbortError') {
+      return { ok: false, aborted: true, unavailable: false, error: '已取消' }
+    }
+    return { ok: false, unavailable: false, error: String(cause?.message ?? cause ?? '查看 GitHub 技能详情失败') }
+  }
+}
+
+export async function installOneGitHubSkill(payload = {}, opts = {}) {
+  try {
+    const res = await fetch('/dsh-skill-scope/catalog/install-one', {
+      method: 'POST',
+      headers: SCOPE_POLICY_HEADERS,
+      body: JSON.stringify(payload ?? {}),
+      signal: opts?.signal,
+    })
+    return await parseCatalogApiResponse(res, '安装 GitHub 技能失败')
+  } catch (cause) {
+    if (cause?.name === 'AbortError') {
+      return { ok: false, aborted: true, unavailable: false, error: '已取消' }
+    }
+    return { ok: false, unavailable: false, error: String(cause?.message ?? cause ?? '安装 GitHub 技能失败') }
   }
 }
 
